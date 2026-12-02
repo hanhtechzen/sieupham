@@ -1,0 +1,713 @@
+import { useEffect, useState } from 'react';
+import {
+  Play,
+  Pause,
+  CheckCircle2,
+  RotateCcw,
+  History,
+  Undo2,
+  Redo2,
+  Trash2,
+  Save,
+  FolderOpen,
+  ZoomIn,
+  ZoomOut,
+  Square,
+  Link2,
+  Bot,
+  Send,
+} from 'lucide-react';
+import { api, DownloadedFile, VoiceProfile, WorkflowRun } from '../api';
+
+interface FlowNode {
+  id: string;
+  type: string;
+  title: string;
+  subtitle: string;
+  x: number;
+  y: number;
+  headerColor: string;
+  inputs: string[];
+  outputs: string[];
+  config: Record<string, string | boolean | number>;
+}
+
+type EdgePair = [string, string];
+
+const TEMPLATES: Record<string, { label: string; nodes: FlowNode[]; edges: EdgePair[] }> = {
+  shorts_reup: {
+    label: 'Reup Shorts 9:16 • Video → TTS → Chuyển mã + Che Sub → Xuất bản',
+    nodes: [
+      { id: 'n_start', type: 'start', title: 'Bắt đầu', subtitle: 'Kích hoạt thủ công', x: 30, y: 50, headerColor: '#166534', inputs: [], outputs: ['Tiếp'], config: {} },
+      { id: 'n_source', type: 'source', title: 'Video đầu vào', subtitle: 'Chọn tệp từ Kho', x: 250, y: 40, headerColor: '#1e3a8a', inputs: ['Vào'], outputs: ['Video'], config: { filePath: '' } },
+      { id: 'n_tts', type: 'tts', title: 'TTS • Tạo giọng đọc', subtitle: 'Edge Neural / Clone', x: 250, y: 210, headerColor: '#9a3412', inputs: ['Văn bản'], outputs: ['Audio'], config: { provider: 'edge', voice: 'vi-VN-HoaiMyNeural', text: 'Xin chào các bạn, cùng xem đoạn phim hấp dẫn ngay sau đây!' } },
+      { id: 'n_transcode', type: 'transcode', title: 'Chuyển mã FFmpeg', subtitle: 'Shorts 9:16 • H.264/AAC', x: 500, y: 80, headerColor: '#312e81', inputs: ['Video', 'Audio', 'SRT'], outputs: ['MP4'], config: { quality: 'Shorts / TikTok (9:16)', blurBg: true, cheSub: true, burnSrt: false, useExternalAudio: true, filterPreset: 'cinema' } },
+      { id: 'n_publish', type: 'publish', title: 'Đóng gói / Webhook', subtitle: 'Lưu thư mục published', x: 740, y: 120, headerColor: '#374151', inputs: ['Video'], outputs: ['Xong'], config: { webhookUrl: '' } },
+      { id: 'n_end', type: 'end', title: 'Hoàn tất', subtitle: 'Kết thúc quy trình', x: 740, y: 270, headerColor: '#1e293b', inputs: ['Vào'], outputs: [], config: {} },
+    ],
+    edges: [
+      ['n_start', 'n_source'],
+      ['n_source', 'n_tts'],
+      ['n_tts', 'n_transcode'],
+      ['n_source', 'n_transcode'],
+      ['n_transcode', 'n_publish'],
+      ['n_publish', 'n_end'],
+    ],
+  },
+  review_auto: {
+    label: 'Full Review Phim • Video → Review AI + TTS + SRT → Burn Sub 1080p',
+    nodes: [
+      { id: 'n_start', type: 'start', title: 'Bắt đầu', subtitle: 'Review tự động', x: 30, y: 80, headerColor: '#166534', inputs: [], outputs: ['Tiếp'], config: {} },
+      { id: 'n_source', type: 'source', title: 'Video đầu vào', subtitle: 'Phim nguồn', x: 240, y: 80, headerColor: '#1e3a8a', inputs: ['Vào'], outputs: ['Video'], config: { filePath: '' } },
+      { id: 'n_review', type: 'review', title: 'Review Phim AI', subtitle: 'STT → Kịch bản → TTS + SRT', x: 460, y: 80, headerColor: '#6d28d9', inputs: ['Video'], outputs: ['Audio + SRT'], config: { characterName: '', storyContext: 'Phim ngắn cao trào bất ngờ', voice: 'capcut-hoatngon' } },
+      { id: 'n_transcode', type: 'transcode', title: 'Ghép Review & Burn Sub', subtitle: 'FFmpeg 1080p', x: 690, y: 80, headerColor: '#312e81', inputs: ['Video', 'Audio', 'SRT'], outputs: ['MP4'], config: { quality: '1080p', cheSub: true, burnSrt: true, useExternalAudio: true, filterPreset: 'vivid' } },
+      { id: 'n_end', type: 'end', title: 'Hoàn tất', subtitle: 'Xuất file cuối', x: 690, y: 250, headerColor: '#1e293b', inputs: ['Vào'], outputs: [], config: {} },
+    ],
+    edges: [
+      ['n_start', 'n_source'],
+      ['n_source', 'n_review'],
+      ['n_review', 'n_transcode'],
+      ['n_transcode', 'n_end'],
+    ],
+  },
+  dl_stt_trans: {
+    label: 'Tải Link → STT → Dịch SRT → Chuyển mã Video',
+    nodes: [
+      { id: 'n_start', type: 'start', title: 'Bắt đầu', subtitle: 'Link tự động', x: 30, y: 80, headerColor: '#166534', inputs: [], outputs: ['Tiếp'], config: {} },
+      { id: 'n_dl', type: 'download', title: 'Tải Video (yt-dlp)', subtitle: 'Từ URL bất kỳ', x: 240, y: 80, headerColor: '#0369a1', inputs: ['Vào'], outputs: ['Video'], config: { url: '', quality: '1080p' } },
+      { id: 'n_stt', type: 'stt', title: 'STT • Tách phụ đề', subtitle: 'Whisper Local / API', x: 460, y: 80, headerColor: '#0e7490', inputs: ['Video'], outputs: ['SRT'], config: { model: 'small', language: 'auto' } },
+      { id: 'n_tr', type: 'translate_srt', title: 'Dịch SRT sang Việt', subtitle: 'AI / M2M100 / Free', x: 460, y: 240, headerColor: '#4338ca', inputs: ['SRT'], outputs: ['SRT Việt'], config: { targetLang: 'Vietnamese' } },
+      { id: 'n_transcode', type: 'transcode', title: 'Đốt Sub & Xuất MP4', subtitle: 'FFmpeg', x: 690, y: 150, headerColor: '#312e81', inputs: ['Video', 'SRT'], outputs: ['MP4'], config: { quality: '1080p', burnSrt: true, useExternalAudio: false } },
+      { id: 'n_end', type: 'end', title: 'Hoàn tất', subtitle: 'Xong', x: 690, y: 310, headerColor: '#1e293b', inputs: ['Vào'], outputs: [], config: {} },
+    ],
+    edges: [
+      ['n_start', 'n_dl'],
+      ['n_dl', 'n_stt'],
+      ['n_stt', 'n_tr'],
+      ['n_tr', 'n_transcode'],
+      ['n_transcode', 'n_end'],
+    ],
+  },
+};
+
+const PALETTE: Array<{ group: string; items: Array<{ type: string; label: string; color: string; sub: string }> }> = [
+  {
+    group: 'ĐẦU VÀO',
+    items: [
+      { type: 'source', label: 'Video đầu vào', color: '#1e3a8a', sub: 'Chọn từ Kho' },
+      { type: 'audio_input', label: 'Âm thanh đầu vào', color: '#1d4ed8', sub: 'MP3 / WAV' },
+      { type: 'srt_input', label: 'SRT / Văn bản đầu vào', color: '#2563eb', sub: 'Kịch bản / SRT' },
+    ],
+  },
+  {
+    group: 'TẢI XUỐNG',
+    items: [{ type: 'download', label: 'Tải video qua URL', color: '#0369a1', sub: 'yt-dlp' }],
+  },
+  {
+    group: 'XỬ LÝ AI & FFMPEG',
+    items: [
+      { type: 'stt', label: 'STT • Nhận dạng giọng', color: '#0e7490', sub: 'Whisper' },
+      { type: 'translate_srt', label: 'Dịch SRT đa ngôn ngữ', color: '#4338ca', sub: 'AI / M2M100 / Free' },
+      { type: 'review', label: 'Tạo Review Phim AI', color: '#6d28d9', sub: 'Script + Voice + SRT' },
+      { type: 'tts', label: 'TTS • Tạo giọng đọc', color: '#9a3412', sub: 'Edge / Clone' },
+      { type: 'transcode', label: 'Chuyển mã FFmpeg', color: '#312e81', sub: 'Scale / Sub / Dub' },
+    ],
+  },
+  {
+    group: 'XUẤT BẢN & ĐIỀU KHIỂN',
+    items: [
+      { type: 'publish', label: 'Đóng gói / Webhook API', color: '#374151', sub: 'Lưu / Gửi API' },
+      { type: 'end', label: 'Hoàn tất', color: '#1e293b', sub: 'Kết thúc' },
+    ],
+  },
+];
+
+export function AutomationView() {
+  const [templateKey, setTemplateKey] = useState('shorts_reup');
+  const [workflowName, setWorkflowName] = useState('Quy trình Shorts Tự động');
+  const [nodes, setNodes] = useState<FlowNode[]>(TEMPLATES.shorts_reup.nodes);
+  const [edges, setEdges] = useState<EdgePair[]>(TEMPLATES.shorts_reup.edges);
+  const [history, setHistory] = useState<Array<{ nodes: FlowNode[]; edges: EdgePair[] }>>([]);
+  const [future, setFuture] = useState<Array<{ nodes: FlowNode[]; edges: EdgePair[] }>>([]);
+
+  const [selectedId, setSelectedId] = useState<string>('n_transcode');
+  const [connectFrom, setConnectFrom] = useState<string | null>(null);
+  const [paletteQuery, setPaletteQuery] = useState('');
+  const [zoom, setZoom] = useState(92);
+  const [dragging, setDragging] = useState<{ id: string; ox: number; oy: number } | null>(null);
+
+  const [files, setFiles] = useState<DownloadedFile[]>([]);
+  const [exportsList, setExportsList] = useState<DownloadedFile[]>([]);
+  const [voices, setVoices] = useState<VoiceProfile[]>([]);
+  const [savedWorkflows, setSavedWorkflows] = useState<Array<{ id: string; name: string; nodes: unknown[]; edges: unknown[] }>>([]);
+  const [runs, setRuns] = useState<WorkflowRun[]>([]);
+  const [activeRun, setActiveRun] = useState<WorkflowRun | null>(null);
+  const [drawer, setDrawer] = useState<'none' | 'history' | 'saved' | 'mcp'>('none');
+  const [logs, setLogs] = useState<string[]>(['Sẵn sàng. Click chấm tròn xanh (đầu ra) → click chấm xanh dương (đầu vào) để nối dây node.']);
+
+  // AI MCP Chat
+  const [chatInput, setChatInput] = useState('');
+  const [chatMsgs, setChatMsgs] = useState<Array<{ role: 'user' | 'ai'; text: string }>>([
+    { role: 'ai', text: 'N3ON AI MCP sẵn sàng. Gõ câu hỏi hoặc lệnh: /list, /stats, /clean, /tts <text>, /translate <text>, /download <url>.' },
+  ]);
+  const [chatBusy, setChatBusy] = useState(false);
+
+  const loadAux = async () => {
+    try {
+      const [f, e, v, wfs, r] = await Promise.all([
+        api.listFiles(),
+        api.editorExports(),
+        api.listVoices(),
+        api.listWorkflows(),
+        api.listWorkflowRuns(),
+      ]);
+      setFiles(f.files);
+      setExportsList(e.files);
+      setVoices(v.voices);
+      setSavedWorkflows(wfs.workflows);
+      setRuns(r.runs);
+      if (f.files[0]) {
+        setNodes((prev) =>
+          prev.map((n) => (n.type === 'source' && !n.config.filePath ? { ...n, config: { ...n.config, filePath: f.files[0].path } } : n))
+        );
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    loadAux();
+  }, []);
+
+  // Poll live workflow run progress
+  useEffect(() => {
+    if (!activeRun || activeRun.status !== 'running') return;
+    const t = setInterval(async () => {
+      try {
+        const updated = await api.getWorkflowRun(activeRun.id);
+        setActiveRun(updated);
+        setLogs(updated.logs);
+        if (updated.status !== 'running') {
+          loadAux();
+        }
+      } catch {
+        // ignore
+      }
+    }, 800);
+    return () => clearInterval(t);
+  }, [activeRun]);
+
+  const pushHistory = (nextNodes: FlowNode[], nextEdges: EdgePair[]) => {
+    setHistory((h) => [...h.slice(-20), { nodes, edges }]);
+    setFuture([]);
+    setNodes(nextNodes);
+    setEdges(nextEdges);
+  };
+
+  const undo = () => {
+    if (history.length === 0) return;
+    const prev = history[history.length - 1];
+    setHistory((h) => h.slice(0, -1));
+    setFuture((f) => [{ nodes, edges }, ...f]);
+    setNodes(prev.nodes);
+    setEdges(prev.edges);
+  };
+
+  const redo = () => {
+    if (future.length === 0) return;
+    const nxt = future[0];
+    setFuture((f) => f.slice(1));
+    setHistory((h) => [...h, { nodes, edges }]);
+    setNodes(nxt.nodes);
+    setEdges(nxt.edges);
+  };
+
+  const applyTemplate = (key: string) => {
+    const tpl = TEMPLATES[key];
+    if (!tpl) return;
+    const seededNodes = tpl.nodes.map((n) =>
+      n.type === 'source' && files[0] ? { ...n, config: { ...n.config, filePath: files[0].path } } : n
+    );
+    pushHistory(seededNodes, tpl.edges);
+    setWorkflowName(tpl.label.split('•')[0].trim());
+    setLogs((p) => [...p, `Đã nạp mẫu: ${tpl.label}`]);
+  };
+
+  const addNodeFromPalette = (item: { type: string; label: string; color: string; sub: string }) => {
+    const id = `n_${Date.now().toString().slice(-5)}`;
+    const next: FlowNode = {
+      id,
+      type: item.type,
+      title: item.label,
+      subtitle: item.sub,
+      x: 160 + (nodes.length % 4) * 55,
+      y: 110 + (nodes.length % 3) * 55,
+      headerColor: item.color,
+      inputs: item.type === 'start' ? [] : ['Đầu vào'],
+      outputs: item.type === 'end' ? [] : ['Đầu ra'],
+      config: item.type === 'source' && files[0] ? { filePath: files[0].path } : {},
+    };
+    pushHistory([...nodes, next], edges);
+    setSelectedId(id);
+  };
+
+  const deleteSelectedNode = () => {
+    if (nodes.length <= 1) return;
+    pushHistory(
+      nodes.filter((n) => n.id !== selectedId),
+      edges.filter(([a, b]) => a !== selectedId && b !== selectedId)
+    );
+  };
+
+  const handleConnectInput = (targetId: string) => {
+    if (!connectFrom || connectFrom === targetId) {
+      setConnectFrom(null);
+      return;
+    }
+    const exists = edges.some(([a, b]) => a === connectFrom && b === targetId);
+    if (!exists) {
+      pushHistory(nodes, [...edges, [connectFrom, targetId]]);
+      setLogs((p) => [...p, `Đã nối dây: ${connectFrom} → ${targetId}`]);
+    }
+    setConnectFrom(null);
+  };
+
+  const handleValidate = async () => {
+    const res = await api.validateWorkflow(nodes, edges);
+    if (res.valid) {
+      setLogs((p) => [...p, `✓ Sơ đồ hợp lệ (${res.order.length} bước theo thứ tự DAG).`]);
+    } else {
+      setLogs((p) => [...p, `✗ Lỗi sơ đồ: ${res.errors.join('; ')}`]);
+    }
+  };
+
+  const handleRunFlow = async () => {
+    try {
+      const run = await api.runWorkflow({ name: workflowName, nodes, edges });
+      setActiveRun(run);
+      setLogs(run.logs);
+    } catch (e) {
+      setLogs((p) => [...p, `✗ Không thể khởi chạy: ${e instanceof Error ? e.message : 'unknown'}`]);
+    }
+  };
+
+  const handleSaveWorkflow = async () => {
+    const name = window.prompt('Tên quy trình cần lưu:', workflowName);
+    if (!name || !name.trim()) return;
+    setWorkflowName(name.trim());
+    await api.saveWorkflow({ name: name.trim(), nodes, edges });
+    setLogs((p) => [...p, `✓ Đã lưu quy trình "${name.trim()}" xuống ổ đĩa.`]);
+    loadAux();
+  };
+
+  const handleSendChat = async () => {
+    if (!chatInput.trim() || chatBusy) return;
+    const msg = chatInput.trim();
+    setChatInput('');
+    setChatMsgs((p) => [...p, { role: 'user', text: msg }]);
+    setChatBusy(true);
+    try {
+      const res = await api.assistantChat(msg);
+      setChatMsgs((p) => [...p, { role: 'ai', text: `[${res.provider}]\n${res.reply}` }]);
+    } catch (e) {
+      setChatMsgs((p) => [...p, { role: 'ai', text: `Lỗi: ${e instanceof Error ? e.message : 'unknown'}` }]);
+    } finally {
+      setChatBusy(false);
+    }
+  };
+
+  const selectedNode = nodes.find((n) => n.id === selectedId) || nodes[0];
+  const updateConfig = (key: string, val: string | boolean | number) => {
+    setNodes((prev) => prev.map((n) => (n.id === selectedId ? { ...n, config: { ...n.config, [key]: val } } : n)));
+  };
+
+  const isRunning = activeRun?.status === 'running';
+
+  return (
+    <div className="module-fill">
+      <div className="module-breadcrumb">Auto • DAG Workflow Engine</div>
+
+      {/* Toolbar Row 1 */}
+      <div className="card" style={{ padding: '8px 12px' }}>
+        <div className="row" style={{ justifyContent: 'space-between' }}>
+          <div className="row" style={{ gap: 6 }}>
+            <button className="btn" disabled={history.length === 0} onClick={undo}><Undo2 size={13} /> Hoàn tác</button>
+            <button className="btn" disabled={future.length === 0} onClick={redo}><Redo2 size={13} /> Làm lại</button>
+            <select className="select" style={{ minWidth: 280 }} value={templateKey} onChange={(e) => setTemplateKey(e.target.value)}>
+              {Object.entries(TEMPLATES).map(([k, t]) => (
+                <option key={k} value={k}>{t.label}</option>
+              ))}
+            </select>
+            <button className="btn" onClick={() => applyTemplate(templateKey)}>Dùng mẫu</button>
+          </div>
+          <div className="row" style={{ gap: 6 }}>
+            <button className="btn" onClick={deleteSelectedNode}><Trash2 size={13} /> Xóa bước</button>
+            <button className="btn" onClick={handleSaveWorkflow}><Save size={13} /> Lưu</button>
+            <button className={`btn ${drawer === 'saved' ? 'btn-purple' : ''}`} onClick={() => setDrawer(drawer === 'saved' ? 'none' : 'saved')}>
+              <FolderOpen size={13} /> Mở ({savedWorkflows.length})
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Toolbar Row 2 */}
+      <div className="row" style={{ gap: 8 }}>
+        <button className="btn btn-lavender" onClick={handleRunFlow} disabled={isRunning}>
+          <Play size={14} /> {isRunning ? 'Đang chạy luồng thật...' : 'Khởi động luồng DAG'}
+        </button>
+        {isRunning && activeRun && (
+          <>
+            <button className="btn" onClick={() => api.controlWorkflowRun(activeRun.id, activeRun.paused ? 'resume' : 'pause').then(setActiveRun)}>
+              {activeRun.paused ? <RotateCcw size={14} /> : <Pause size={14} />} {activeRun.paused ? 'Tiếp tục' : 'Tạm dừng'}
+            </button>
+            <button className="btn danger" onClick={() => api.controlWorkflowRun(activeRun.id, 'cancel').then(setActiveRun)}>
+              <Square size={14} /> Hủy luồng
+            </button>
+          </>
+        )}
+        <button className="btn" onClick={handleValidate}><CheckCircle2 size={14} /> Kiểm tra DAG</button>
+        <button className={`btn ${drawer === 'history' ? 'btn-purple' : ''}`} onClick={() => { setDrawer(drawer === 'history' ? 'none' : 'history'); loadAux(); }}>
+          <History size={14} /> Lịch sử ({runs.length})
+        </button>
+        <button className={`btn ${drawer === 'mcp' ? 'btn-purple' : ''}`} onClick={() => setDrawer(drawer === 'mcp' ? 'none' : 'mcp')}>
+          <Bot size={14} /> AI MCP Assistant
+        </button>
+        {connectFrom && (
+          <span className="pill" style={{ background: '#7c3aed', color: '#fff' }}>
+            <Link2 size={12} /> Đang nối từ {connectFrom} — Click cổng vào của node đích (hoặc click lại để hủy)
+          </span>
+        )}
+      </div>
+
+      {/* Optional Drawers */}
+      {drawer === 'saved' && (
+        <div className="card" style={{ maxHeight: 170, overflowY: 'auto' }}>
+          <h2 className="card-title">Quy trình đã lưu ({savedWorkflows.length})</h2>
+          <div className="list">
+            {savedWorkflows.map((wf) => (
+              <div key={wf.id} className="list-item">
+                <strong>{wf.name}</strong>
+                <div className="row">
+                  <button
+                    className="btn btn-purple"
+                    onClick={() => {
+                      pushHistory(wf.nodes as FlowNode[], wf.edges as EdgePair[]);
+                      setWorkflowName(wf.name);
+                      setDrawer('none');
+                    }}
+                  >
+                    Mở
+                  </button>
+                  <button className="btn danger" onClick={() => api.deleteWorkflow(wf.id).then(loadAux)}>Xóa</button>
+                </div>
+              </div>
+            ))}
+            {savedWorkflows.length === 0 && <div className="muted">Chưa có quy trình nào được lưu.</div>}
+          </div>
+        </div>
+      )}
+
+      {drawer === 'history' && (
+        <div className="card" style={{ maxHeight: 190, overflowY: 'auto' }}>
+          <h2 className="card-title">Lịch sử chạy DAG ({runs.length})</h2>
+          <div className="list">
+            {runs.map((r) => (
+              <div key={r.id} className="list-item">
+                <div>
+                  <strong>{r.name}</strong> <span className="pill">{r.status.toUpperCase()}</span>
+                  <div className="muted" style={{ fontSize: 11 }}>{r.logs[r.logs.length - 1]}</div>
+                </div>
+                <span className="muted" style={{ fontSize: 11 }}>{r.outputs.length} output</span>
+              </div>
+            ))}
+            {runs.length === 0 && <div className="muted">Chưa có lịch sử chạy.</div>}
+          </div>
+        </div>
+      )}
+
+      {drawer === 'mcp' && (
+        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 240 }}>
+          <div style={{ overflowY: 'auto', flex: 1, display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {chatMsgs.map((m, i) => (
+              <div key={i} style={{ fontSize: 12.5, whiteSpace: 'pre-wrap', padding: '6px 10px', borderRadius: 8, background: m.role === 'user' ? 'rgba(124,58,237,0.22)' : 'rgba(255,255,255,0.04)' }}>
+                <strong>{m.role === 'user' ? 'Operator' : 'N3ON MCP'}:</strong> {m.text}
+              </div>
+            ))}
+          </div>
+          <div className="row">
+            <input
+              className="input grow"
+              placeholder="Gõ lệnh (/stats, /list, /tts ..., /clean) hoặc hỏi AI..."
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && handleSendChat()}
+            />
+            <button className="btn btn-purple" disabled={chatBusy} onClick={handleSendChat}><Send size={13} /> Gửi</button>
+          </div>
+        </div>
+      )}
+
+      {/* 3-Column Node Studio */}
+      <div className="auto-grid">
+        {/* Left: Khối chức năng */}
+        <div className="card auto-palette">
+          <div style={{ fontWeight: 700, marginBottom: 8 }}>Khối chức năng</div>
+          <input className="input" style={{ width: '100%', marginBottom: 10 }} placeholder="Tìm khối..." value={paletteQuery} onChange={(e) => setPaletteQuery(e.target.value)} />
+          <div style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {PALETTE.map((grp) => {
+              const matched = grp.items.filter((i) => i.label.toLowerCase().includes(paletteQuery.toLowerCase()));
+              if (!matched.length) return null;
+              return (
+                <div key={grp.group}>
+                  <div className="sidebar-section-label" style={{ padding: 0, marginBottom: 5 }}>{grp.group}</div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    {matched.map((item) => (
+                      <button key={item.type + item.label} className="sys-btn" onClick={() => addNodeFromPalette(item)}>
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Center: Interactive Node Canvas */}
+        <div
+          className="node-canvas-wrap"
+          onMouseMove={(e) => {
+            if (!dragging) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const nx = Math.max(10, (e.clientX - rect.left) / (zoom / 100) - dragging.ox);
+            const ny = Math.max(10, (e.clientY - rect.top) / (zoom / 100) - dragging.oy);
+            setNodes((prev) => prev.map((n) => (n.id === dragging.id ? { ...n, x: Math.round(nx), y: Math.round(ny) } : n)));
+          }}
+          onMouseUp={() => setDragging(null)}
+        >
+          <div className="canvas-toolbar">
+            <span className="muted" style={{ fontSize: 12 }}>Sơ đồ DAG ({nodes.length} node • {edges.length} kết nối — Click dây để xóa)</span>
+            <div className="row" style={{ gap: 6 }}>
+              <span className="muted" style={{ fontSize: 11.5 }}>{zoom}%</span>
+              <button className="btn icon-btn" onClick={() => setZoom((z) => Math.min(120, z + 10))}><ZoomIn size={13} /></button>
+              <button className="btn icon-btn" onClick={() => setZoom((z) => Math.max(60, z - 10))}><ZoomOut size={13} /></button>
+            </div>
+          </div>
+
+          <div className="node-canvas" style={{ transform: `scale(${zoom / 100})`, transformOrigin: 'top left' }}>
+            <svg className="node-edges-svg" style={{ pointerEvents: 'auto' }}>
+              {edges.map(([fromId, toId]) => {
+                const a = nodes.find((n) => n.id === fromId);
+                const b = nodes.find((n) => n.id === toId);
+                if (!a || !b) return null;
+                const x1 = a.x + 190;
+                const y1 = a.y + 44;
+                const x2 = b.x;
+                const y2 = b.y + 44;
+                const mx = (x1 + x2) / 2;
+                return (
+                  <path
+                    key={`${fromId}-${toId}`}
+                    d={`M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`}
+                    stroke="#60a5fa"
+                    strokeWidth="2.5"
+                    fill="none"
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => pushHistory(nodes, edges.filter(([f, t]) => !(f === fromId && t === toId)))}
+                  />
+                );
+              })}
+            </svg>
+
+            {nodes.map((node) => {
+              const isActive = activeRun?.currentNodeId === node.id;
+              const isDone = activeRun?.completedNodes.includes(node.id);
+              const isFailed = activeRun?.failedNodeId === node.id;
+              return (
+                <div
+                  key={node.id}
+                  className={`flow-node ${selectedId === node.id ? 'selected' : ''} ${isActive ? 'running' : ''} ${isDone ? 'done' : ''} ${isFailed ? 'failed' : ''}`}
+                  style={{ left: node.x, top: node.y }}
+                  onMouseDown={(e) => {
+                    setSelectedId(node.id);
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setDragging({ id: node.id, ox: (e.clientX - rect.left) / (zoom / 100), oy: (e.clientY - rect.top) / (zoom / 100) });
+                  }}
+                >
+                  <div className="flow-node-header" style={{ background: node.headerColor }}>
+                    <div style={{ fontWeight: 700, fontSize: 12.5 }}>{node.title}</div>
+                    <div style={{ fontSize: 10.5, opacity: 0.85 }}>{node.subtitle}</div>
+                  </div>
+                  <div className="flow-node-body">
+                    <div>
+                      {node.inputs.map((inp) => (
+                        <div
+                          key={inp}
+                          className="port-row"
+                          style={{ cursor: 'pointer' }}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={() => handleConnectInput(node.id)}
+                          title="Click để nhận kết nối"
+                        >
+                          <span className="port-dot in" /> {inp}
+                        </div>
+                      ))}
+                    </div>
+                    <div style={{ textAlign: 'right' }}>
+                      {node.outputs.map((out) => (
+                        <div
+                          key={out}
+                          className="port-row right"
+                          style={{ cursor: 'pointer' }}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={() => setConnectFrom(connectFrom === node.id ? null : node.id)}
+                          title="Click để kéo kết nối tới node khác"
+                        >
+                          {out} <span className="port-dot out" />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Right: Dynamic Node Inspector */}
+        <div className="card auto-inspector" style={{ overflowY: 'auto' }}>
+          <div style={{ fontWeight: 700, marginBottom: 4 }}>Cấu hình node</div>
+          <div className="muted" style={{ fontSize: 12, marginBottom: 12 }}>{selectedNode?.title} ({selectedNode?.type})</div>
+
+          {selectedNode?.type === 'source' && (
+            <div className="field">
+              <label>Video nguồn</label>
+              <select className="select" value={String(selectedNode.config.filePath || '')} onChange={(e) => updateConfig('filePath', e.target.value)}>
+                <option value="">-- Chọn từ Kho tải về --</option>
+                {files.map((f) => <option key={f.path} value={f.path}>{f.name}</option>)}
+              </select>
+            </div>
+          )}
+
+          {selectedNode?.type === 'download' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="field">
+                <label>URL cần tải (yt-dlp)</label>
+                <input className="input" placeholder="https://..." value={String(selectedNode.config.url || '')} onChange={(e) => updateConfig('url', e.target.value)} />
+              </div>
+              <div className="field">
+                <label>Chất lượng</label>
+                <select className="select" value={String(selectedNode.config.quality || '1080p')} onChange={(e) => updateConfig('quality', e.target.value)}>
+                  <option value="best">Cao nhất</option>
+                  <option value="1080p">1080p</option>
+                  <option value="720p">720p</option>
+                </select>
+              </div>
+            </div>
+          )}
+
+          {selectedNode?.type === 'tts' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="field">
+                <label>Engine / Giọng đọc</label>
+                <select className="select" value={String(selectedNode.config.provider || 'edge')} onChange={(e) => updateConfig('provider', e.target.value)}>
+                  <option value="edge">Edge Neural TTS</option>
+                  <option value="capcut">CapCut Review Style</option>
+                  <option value="google">Google TTS</option>
+                  <option value="clone">Hồ sơ Giọng Clone</option>
+                </select>
+              </div>
+              {selectedNode.config.provider === 'clone' && (
+                <div className="field">
+                  <label>Hồ sơ Clone</label>
+                  <select className="select" value={String(selectedNode.config.voiceProfileId || '')} onChange={(e) => updateConfig('voiceProfileId', e.target.value)}>
+                    <option value="">-- Chọn hồ sơ --</option>
+                    {voices.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
+                  </select>
+                </div>
+              )}
+              <div className="field">
+                <label>Nội dung đọc (bỏ trống = dùng text từ node trước)</label>
+                <textarea className="input" rows={4} value={String(selectedNode.config.text || '')} onChange={(e) => updateConfig('text', e.target.value)} />
+              </div>
+            </div>
+          )}
+
+          {selectedNode?.type === 'review' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="field">
+                <label>Nhân vật chính</label>
+                <input className="input" value={String(selectedNode.config.characterName || '')} onChange={(e) => updateConfig('characterName', e.target.value)} />
+              </div>
+              <div className="field">
+                <label>Ngữ cảnh cốt truyện</label>
+                <textarea className="input" rows={3} value={String(selectedNode.config.storyContext || '')} onChange={(e) => updateConfig('storyContext', e.target.value)} />
+              </div>
+            </div>
+          )}
+
+          {selectedNode?.type === 'translate_srt' && (
+            <div className="field">
+              <label>Dịch sang ngôn ngữ</label>
+              <select className="select" value={String(selectedNode.config.targetLang || 'Vietnamese')} onChange={(e) => updateConfig('targetLang', e.target.value)}>
+                <option value="Vietnamese">Tiếng Việt</option>
+                <option value="English">English</option>
+                <option value="Chinese">中文</option>
+              </select>
+            </div>
+          )}
+
+          {selectedNode?.type === 'transcode' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="field">
+                <label>Độ phân giải / Tỷ lệ</label>
+                <select className="select" value={String(selectedNode.config.quality || '1080p')} onChange={(e) => updateConfig('quality', e.target.value)}>
+                  <option value="1080p">Full HD (1920x1080)</option>
+                  <option value="Shorts / TikTok (9:16)">Shorts / TikTok (1080x1920)</option>
+                  <option value="720p">HD (1280x720)</option>
+                </select>
+              </div>
+              <label className="row" style={{ gap: 6, fontSize: 12.5 }}>
+                <input type="checkbox" checked={Boolean(selectedNode.config.blurBg)} onChange={(e) => updateConfig('blurBg', e.target.checked)} />
+                Nền mờ 9:16 (Blur BG)
+              </label>
+              <label className="row" style={{ gap: 6, fontSize: 12.5 }}>
+                <input type="checkbox" checked={Boolean(selectedNode.config.cheSub)} onChange={(e) => updateConfig('cheSub', e.target.checked)} />
+                Che Sub cứng (FFmpeg delogo)
+              </label>
+              <label className="row" style={{ gap: 6, fontSize: 12.5 }}>
+                <input type="checkbox" checked={Boolean(selectedNode.config.burnSrt)} onChange={(e) => updateConfig('burnSrt', e.target.checked)} />
+                Đốt phụ đề SRT từ node trước
+              </label>
+              <label className="row" style={{ gap: 6, fontSize: 12.5 }}>
+                <input type="checkbox" checked={Boolean(selectedNode.config.useExternalAudio)} onChange={(e) => updateConfig('useExternalAudio', e.target.checked)} />
+                Ghép giọng TTS từ node trước
+              </label>
+            </div>
+          )}
+
+          {selectedNode?.type === 'publish' && (
+            <div className="field">
+              <label>Webhook URL xuất bản (để trống = lưu thư mục exports/published)</label>
+              <input className="input" placeholder="https://n8n.../webhook/..." value={String(selectedNode.config.webhookUrl || '')} onChange={(e) => updateConfig('webhookUrl', e.target.value)} />
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Bottom Live Log & Output Bar */}
+      <div className="bottom-action-bar">
+        <div className="muted" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          <strong style={{ color: 'var(--text)' }}>Nhật ký DAG:</strong> {logs[logs.length - 1]}
+        </div>
+        <div className="row">
+          <select className="select" style={{ maxWidth: 260 }}>
+            <option>Đầu ra gần đây ({exportsList.length})</option>
+            {exportsList.map((f) => <option key={f.path}>{f.name}</option>)}
+          </select>
+        </div>
+      </div>
+    </div>
+  );
+}

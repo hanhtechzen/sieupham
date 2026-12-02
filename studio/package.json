@@ -1,0 +1,63 @@
+{
+  "name": "neon-studio",
+  "version": "2.0.0",
+  "description": "All-in-one creator studio (clean-room rebuild): Downloader, Video Editor, AI Voiceover, Comics Translator, Automation",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev:server": "node server/index.js",
+    "dev:web": "vite",
+    "dev": "concurrently -n API,WEB -c cyan,magenta \"npm run dev:server\" \"npm run dev:web\"",
+    "dev:electron": "concurrently -k \"npm run dev:server\" \"npm run dev:web\" \"wait-on http://localhost:5173 && electron .\"",
+    "build:web": "node scripts/build-web.mjs",
+    "build:exe": "npm run build:web && electron-builder --win nsis",
+    "start": "node server/index.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "lucide-react": "^0.469.0",
+    "msedge-tts": "^2.1.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.6",
+    "wait-on": "^8.0.2"
+  },
+  "build": {
+    "appId": "com.operator.neonstudio",
+    "productName": "N3ON Studio",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "server/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
+  }
+}

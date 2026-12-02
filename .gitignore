@@ -1,0 +1,33 @@
+﻿# Dependencies & local toolchains
+node_modules/
+**/node_modules/
+.tools/
+**/.tools/
+release/
+**/release/
+data/
+**/data/
+dist/
+**/dist/
+
+# Installers & large binaries
+*.exe
+*.dll
+*.msi
+*.zip
+
+# Python cache
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Runtime / media / temp
+*.log
+*.part
+*.ytdl
+*.tmp
+.env
+.env.local
+.DS_Store
+Thumbs.db
