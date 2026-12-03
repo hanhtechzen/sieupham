@@ -169,6 +169,7 @@ function finishEditorJob(job, status, error = null) {
 function launchFfmpegJob(job) {
   const settings = loadSettings();
   ensureDir(path.dirname(job.outputPath));
+  ensureTextInputs(job);
   job.status = 'running';
   job.error = null;
   job.progress = 0;
@@ -267,6 +268,7 @@ function runFfmpegJob({ action, inputPath, outputName, args, encoder = 'CPU x264
     encoder,
     args,
     fallbackCpuArgs,
+    textInputs: collectTextInputs(args),
     targetDurationSec,
     batchId,
     error: null,
@@ -323,7 +325,7 @@ function removeEditorJob(jobId) {
 }
 
 function serializeEditorJob(job) {
-  const { process: _p, args: _a, fallbackCpuArgs: _f, ...rest } = job;
+  const { process: _p, args: _a, fallbackCpuArgs: _f, textInputs: _t, ...rest } = job;
   return rest;
 }
 
@@ -367,29 +369,80 @@ function waitForEditorJob(jobId, timeoutMs = 600000) {
 }
 
 /**
- * Quick synchronous probe used while building an export: whether the source has an audio stream
- * (silent clips must not map [0:a]) and its duration. If ffprobe is unavailable we assume audio
- * exists, which keeps the previous behaviour.
+ * Source facts needed while building an export: whether the source has an audio stream (silent
+ * clips must not map [0:a]) and its duration. Results are cached per path + size + mtime.
+ * Callers on request paths should `await primeSourceInfo(path)` first so the build itself never
+ * blocks the event loop; the synchronous probe is only a fallback. If ffprobe is unavailable we
+ * assume audio exists, which keeps the previous behaviour.
  */
+const SOURCE_INFO_FALLBACK = { hasAudio: true, duration: 0, probed: false };
+const sourceInfoCache = new Map();
+const FFPROBE_SOURCE_ARGS = ['-v', 'error', '-show_entries', 'stream=codec_type:format=duration', '-of', 'json'];
+
+function sourceInfoKey(filePath) {
+  try {
+    const st = fs.statSync(filePath);
+    return `${filePath}|${st.size}|${Math.round(st.mtimeMs)}`;
+  } catch {
+    return null;
+  }
+}
+
+function parseSourceInfo(stdout) {
+  const data = JSON.parse(stdout);
+  const streams = Array.isArray(data.streams) ? data.streams : [];
+  return {
+    hasAudio: streams.some((st) => st.codec_type === 'audio'),
+    duration: Number(data.format?.duration) || 0,
+    probed: true,
+  };
+}
+
+function rememberSourceInfo(key, info) {
+  if (!key) return info;
+  if (sourceInfoCache.size > 500) sourceInfoCache.delete(sourceInfoCache.keys().next().value);
+  sourceInfoCache.set(key, info);
+  return info;
+}
+
+/** Async probe that fills the cache (non-blocking). Never rejects. */
+function primeSourceInfo(filePath) {
+  const key = sourceInfoKey(filePath);
+  if (!key) return Promise.resolve(SOURCE_INFO_FALLBACK);
+  if (sourceInfoCache.has(key)) return Promise.resolve(sourceInfoCache.get(key));
+  const settings = loadSettings();
+  return new Promise((resolve) => {
+    execFile(
+      getFfprobePath(settings.ffmpegPath),
+      [...FFPROBE_SOURCE_ARGS, filePath],
+      { timeout: 15000, windowsHide: true },
+      (err, stdout) => {
+        if (err || !stdout) return resolve(SOURCE_INFO_FALLBACK);
+        try {
+          resolve(rememberSourceInfo(key, parseSourceInfo(stdout)));
+        } catch {
+          resolve(SOURCE_INFO_FALLBACK);
+        }
+      }
+    );
+  });
+}
+
 function probeSourceSync(filePath) {
+  const key = sourceInfoKey(filePath);
+  if (key && sourceInfoCache.has(key)) return sourceInfoCache.get(key);
   try {
     const { spawnSync } = require('child_process');
     const settings = loadSettings();
-    const r = spawnSync(
-      getFfprobePath(settings.ffmpegPath),
-      ['-v', 'error', '-show_entries', 'stream=codec_type:format=duration', '-of', 'json', filePath],
-      { timeout: 10000, windowsHide: true, encoding: 'utf8' }
-    );
-    if (r.status !== 0 || !r.stdout) return { hasAudio: true, duration: 0, probed: false };
-    const data = JSON.parse(r.stdout);
-    const streams = Array.isArray(data.streams) ? data.streams : [];
-    return {
-      hasAudio: streams.some((st) => st.codec_type === 'audio'),
-      duration: Number(data.format?.duration) || 0,
-      probed: true,
-    };
+    const r = spawnSync(getFfprobePath(settings.ffmpegPath), [...FFPROBE_SOURCE_ARGS, filePath], {
+      timeout: 5000,
+      windowsHide: true,
+      encoding: 'utf8',
+    });
+    if (r.status !== 0 || !r.stdout) return SOURCE_INFO_FALLBACK;
+    return rememberSourceInfo(key, parseSourceInfo(r.stdout));
   } catch {
-    return { hasAudio: true, duration: 0, probed: false };
+    return SOURCE_INFO_FALLBACK;
   }
 }
 
@@ -436,14 +489,44 @@ function escapeFfmpegText(str) {
  * written to a UTF-8 file and read with `textfile=` + `expansion=none`, so only the file path has
  * to be escaped for the filtergraph.
  */
+// Render inputs live outside DATA_DIR/cache: "Dọn rác" wipes the cache, and queued / restored /
+// retried renders still point at these files. Each job also keeps the texts so missing files are
+// rewritten right before ffmpeg starts.
+const RENDER_INPUTS_DIR = path.join(DATA_DIR, 'render-inputs');
+const drawtextTexts = new Map(); // file path -> text (for jobs created in this process)
+
 function drawtextTextOption(str) {
-  const dir = path.join(DATA_DIR, 'cache', 'drawtext');
-  ensureDir(dir);
+  ensureDir(RENDER_INPUTS_DIR);
   const text = String(str || '').replace(/\r\n?/g, '\n');
   const hash = crypto.createHash('md5').update(text).digest('hex').slice(0, 16);
-  const fp = path.join(dir, `t_${hash}.txt`);
+  const fp = path.join(RENDER_INPUTS_DIR, `t_${hash}.txt`);
   if (!fs.existsSync(fp)) fs.writeFileSync(fp, text, 'utf8');
+  drawtextTexts.set(escapeFilterPath(fp), { fp, text });
   return `textfile='${escapeFilterPath(fp)}':expansion=none`;
+}
+
+/** Text inputs referenced by an ffmpeg arg list ({ fp, text } entries). */
+function collectTextInputs(args) {
+  const joined = (Array.isArray(args) ? args : []).join('\n');
+  const out = [];
+  for (const [escaped, entry] of drawtextTexts) {
+    if (joined.includes(`textfile='${escaped}'`)) out.push(entry);
+  }
+  return out;
+}
+
+/** Re-create drawtext files a job needs if they were deleted since it was queued. */
+function ensureTextInputs(job) {
+  for (const t of Array.isArray(job.textInputs) ? job.textInputs : []) {
+    try {
+      if (t && t.fp && !fs.existsSync(t.fp)) {
+        ensureDir(path.dirname(t.fp));
+        fs.writeFileSync(t.fp, String(t.text || ''), 'utf8');
+      }
+    } catch {
+      // ffmpeg will report the missing file
+    }
+  }
 }
 
 function escapeFilterPath(filePath) {
@@ -1383,6 +1466,7 @@ module.exports = {
   retryEditorJob,
   removeEditorJob,
   serializeEditorJob,
+  primeSourceInfo,
   getVideoThumbnail,
   getVideoFilmstrip,
   startEdit,

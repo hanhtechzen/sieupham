@@ -90,17 +90,26 @@ function loadMasterKey() {
   return { key, scheme: 'plain' };
 }
 
+// A failed unlock (DPAPI error / PowerShell hang, master.key from another Windows account) is
+// remembered for a while: loadSettings decrypts on almost every request, and retrying the
+// synchronous PowerShell call each time would freeze the server for up to 30s per secret.
+const UNLOCK_RETRY_MS = 5 * 60 * 1000;
+let failedUnlockAt = 0;
+
 /** Returns the 32-byte master key (cached) or null when it cannot be obtained. */
 function getMasterKey() {
   if (cachedKey) return cachedKey;
+  if (failedUnlockAt && Date.now() - failedUnlockAt < UNLOCK_RETRY_MS) return null;
   try {
     const { key, scheme } = loadMasterKey();
     cachedKey = key;
     cachedScheme = scheme;
+    failedUnlockAt = 0;
     return cachedKey;
   } catch (err) {
     lastError = err.message;
-    console.error(`[secure] Không mở được master key: ${err.message}`);
+    failedUnlockAt = Date.now();
+    console.error(`[secure] Không mở được master key (thử lại sau ${UNLOCK_RETRY_MS / 60000} phút): ${err.message}`);
     return null;
   }
 }
@@ -216,8 +225,9 @@ function secureStatus() {
   return {
     scheme: cachedScheme || 'none',
     protected: cachedScheme === 'dpapi',
-    warning:
-      cachedScheme === 'plain'
+    warning: failedUnlockAt && !cachedKey
+      ? 'Không mở được master key (DPAPI) — các khoá API đã lưu tạm thời không dùng được. Nếu bạn chuyển dữ liệu sang tài khoản/máy khác, hãy nhập lại khoá.'
+      : cachedScheme === 'plain'
         ? 'Master key đang lưu dạng file thường (không có DPAPI) — chỉ được bảo vệ bằng quyền truy cập file.'
         : null,
     decryptFailures,
@@ -231,6 +241,7 @@ function _resetCache() {
   cachedScheme = null;
   lastError = null;
   decryptFailures = 0;
+  failedUnlockAt = 0;
 }
 
 module.exports = {

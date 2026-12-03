@@ -6,6 +6,8 @@ const { DATA_DIR, ensureDir } = require('./config');
 
 const QUEUE_DIR = path.join(DATA_DIR, 'queues');
 const stores = new Map();
+// Statuses (across all queues) that mean "not finished yet".
+const ACTIVE_STATUSES = new Set(['queued', 'pending', 'running', 'paused']);
 
 function writeAtomic(file, data) {
   ensureDir(path.dirname(file));
@@ -37,9 +39,15 @@ function createJobStore(name, { serialize = (j) => j, maxItems = 300, debounceMs
         }
       })
       .filter(Boolean)
-      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
-      .slice(0, maxItems);
-    return JSON.stringify({ version: 1, savedAt: new Date().toISOString(), jobs: list }, null, 1);
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    // The cap only trims history: unfinished jobs are always kept so they resume after a restart.
+    let finishedKept = 0;
+    const capped = list.filter((j) => {
+      if (ACTIVE_STATUSES.has(j.status)) return true;
+      finishedKept++;
+      return finishedKept <= maxItems;
+    });
+    return JSON.stringify({ version: 1, savedAt: new Date().toISOString(), jobs: capped }, null, 1);
   };
 
   const store = {

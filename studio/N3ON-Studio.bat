@@ -19,9 +19,15 @@ if not exist "%NODE_BIN%" (
 )
 :node_found
 
+rem npm di kem dung ban Node vua chon (ban Node portable trong .tools co san npm.cmd).
+for %%I in ("%NODE_BIN%") do set "NODE_DIR=%%~dpI"
+set "PATH=%NODE_DIR%;%PATH%"
+set "NPM_CMD=%NODE_DIR%npm.cmd"
+if not exist "%NPM_CMD%" set "NPM_CMD=npm"
+
 if not exist "%~dp0node_modules\express" (
   echo [N3ON Studio] Chua cai thu vien. Dang chay "npm install"...
-  call npm install --no-audit --no-fund
+  call "%NPM_CMD%" install --no-audit --no-fund
   if errorlevel 1 (
     echo [N3ON Studio] npm install that bai.
     pause

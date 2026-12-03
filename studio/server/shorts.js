@@ -7,7 +7,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { loadSettings, DATA_DIR, ensureDir } = require('./config');
 const { createJobStore, onShutdown, INTERRUPTED_NOTE } = require('./jobstore');
-const { probeMedia, startEdit, listEditorJobs } = require('./editor');
+const { probeMedia, startEdit, listEditorJobs, primeSourceInfo } = require('./editor');
 const { transcribeMedia } = require('./voiceover');
 const { generateText } = require('./ai');
 
@@ -1225,6 +1225,7 @@ async function exportShorts(payload = {}) {
       }
     }
     const opts = buildClipExportOptions({ inputPath: job.filePath, start, end, aspectFill, subtitlePath, overlayText: overlayTitle ? title : '', hasAudio: job.analysis?.hasAudio !== false });
+    await primeSourceInfo(job.filePath);
     const ej = startEdit(opts);
     results.push({
       clipId,
