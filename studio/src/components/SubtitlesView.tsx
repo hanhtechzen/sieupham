@@ -395,6 +395,8 @@ export function SubtitlesView() {
               <option value="Vietnamese">Dịch → Việt</option>
               <option value="English">Dịch → Anh</option>
               <option value="Chinese">Dịch → Trung</option>
+              <option value="Spanish (Latin America)">Dịch → Tây Ban Nha</option>
+              <option value="Brazilian Portuguese">Dịch → Bồ Đào Nha (BR)</option>
             </select>
             <button className="btn btn-purple" disabled={busy || cues.length === 0} onClick={handleTranslateAll}>
               <Languages size={14} /> Dịch SRT

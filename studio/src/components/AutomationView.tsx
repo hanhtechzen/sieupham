@@ -42,7 +42,37 @@ interface FlowNode {
 
 type EdgePair = [string, string];
 
+const LANG_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'Tiếng Việt', label: 'Tiếng Việt' },
+  { value: 'English', label: 'English' },
+  { value: 'Spanish (Latin America)', label: 'Español (Latinoamérica)' },
+  { value: 'Spanish (Spain)', label: 'Español (España)' },
+  { value: 'Brazilian Portuguese', label: 'Português (Brasil)' },
+  { value: 'Chinese', label: '中文' },
+  { value: 'Japanese', label: '日本語' },
+  { value: 'Korean', label: '한국어' },
+];
+
 const TEMPLATES: Record<string, { label: string; nodes: FlowNode[]; edges: EdgePair[] }> = {
+  dub_es_ptbr: {
+    label: 'Lồng tiếng ES / PT-BR • Video → STT → Lồng tiếng AI khớp giờ → MP4 có phụ đề',
+    nodes: [
+      { id: 'n_start', type: 'start', title: 'Bắt đầu', subtitle: 'Kích hoạt thủ công', x: 30, y: 80, headerColor: '#166534', inputs: [], outputs: ['Tiếp'], config: {} },
+      { id: 'n_source', type: 'source', title: 'Video đầu vào', subtitle: 'Video bạn có quyền dùng', x: 230, y: 80, headerColor: '#1e3a8a', inputs: ['Vào'], outputs: ['Video'], config: { filePath: '' } },
+      { id: 'n_stt', type: 'stt', title: 'STT • Lời thoại gốc', subtitle: 'Whisper Local / API', x: 440, y: 40, headerColor: '#0e7490', inputs: ['Video'], outputs: ['SRT'], config: { model: 'small', language: 'auto' } },
+      { id: 'n_dub', type: 'dub', title: 'Lồng tiếng AI', subtitle: 'Dịch + giọng khớp mốc thời gian', x: 440, y: 210, headerColor: '#be185d', inputs: ['Video', 'SRT'], outputs: ['Audio + SRT'], config: { targetLang: 'Spanish (Latin America)', multiSpeaker: true, keepBackground: true } },
+      { id: 'n_transcode', type: 'transcode', title: 'Ghép giọng & phụ đề', subtitle: 'FFmpeg 1080p', x: 680, y: 120, headerColor: '#312e81', inputs: ['Video', 'Audio', 'SRT'], outputs: ['MP4'], config: { quality: '1080p', burnSrt: true, useExternalAudio: true, cheSub: false } },
+      { id: 'n_end', type: 'end', title: 'Hoàn tất', subtitle: 'Xuất file cuối', x: 680, y: 290, headerColor: '#1e293b', inputs: ['Vào'], outputs: [], config: {} },
+    ],
+    edges: [
+      ['n_start', 'n_source'],
+      ['n_source', 'n_stt'],
+      ['n_stt', 'n_dub'],
+      ['n_dub', 'n_transcode'],
+      ['n_source', 'n_transcode'],
+      ['n_transcode', 'n_end'],
+    ],
+  },
   shorts_reup: {
     label: 'Reup Shorts 9:16 • Video → TTS → Chuyển mã + Che Sub → Xuất bản',
     nodes: [
@@ -118,6 +148,7 @@ const PALETTE: Array<{ group: string; items: Array<{ type: string; label: string
       { type: 'translate_srt', label: 'Dịch SRT đa ngôn ngữ', color: '#4338ca', sub: 'AI / M2M100 / Free' },
       { type: 'review', label: 'Tạo Review Phim AI', color: '#6d28d9', sub: 'Script + Voice + SRT' },
       { type: 'tts', label: 'TTS • Tạo giọng đọc', color: '#9a3412', sub: 'Edge / Clone' },
+      { type: 'dub', label: 'Lồng tiếng AI (khớp thời gian)', color: '#be185d', sub: 'Dịch + giọng theo mốc' },
       { type: 'transcode', label: 'Chuyển mã FFmpeg', color: '#312e81', sub: 'Scale / Sub / Dub' },
     ],
   },
@@ -676,6 +707,14 @@ export function AutomationView() {
                 </div>
               )}
               <div className="field">
+                <label>Ngôn ngữ đọc (bỏ trống = theo bước Dịch trước đó)</label>
+                <select className="select" value={String(selectedNode.config.language || '')} onChange={(e) => updateConfig('language', e.target.value)}>
+                  <option value="">Theo luồng</option>
+                  {LANG_OPTIONS.map((l) => <option key={l.value} value={l.value}>{l.label}</option>)}
+                </select>
+                <div className="muted" style={{ fontSize: 11 }}>Giọng tự đổi sang giọng của ngôn ngữ này nếu giọng đang chọn không nói được.</div>
+              </div>
+              <div className="field">
                 <label>Nội dung đọc (bỏ trống = dùng text từ node trước)</label>
                 <textarea className="input" rows={4} value={String(selectedNode.config.text || '')} onChange={(e) => updateConfig('text', e.target.value)} />
               </div>
@@ -692,6 +731,43 @@ export function AutomationView() {
                 <label>Ngữ cảnh cốt truyện</label>
                 <textarea className="input" rows={3} value={String(selectedNode.config.storyContext || '')} onChange={(e) => updateConfig('storyContext', e.target.value)} />
               </div>
+              <div className="field">
+                <label>Ngôn ngữ kịch bản & giọng đọc</label>
+                <select className="select" value={String(selectedNode.config.language || '')} onChange={(e) => updateConfig('language', e.target.value)}>
+                  <option value="">Theo luồng (mặc định Tiếng Việt)</option>
+                  {LANG_OPTIONS.map((l) => <option key={l.value} value={l.value}>{l.label}</option>)}
+                </select>
+              </div>
+            </div>
+          )}
+
+          {selectedNode?.type === 'dub' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="field">
+                <label>Lồng tiếng sang</label>
+                <select className="select" value={String(selectedNode.config.targetLang || '')} onChange={(e) => updateConfig('targetLang', e.target.value)}>
+                  <option value="">Theo bước Dịch trước đó</option>
+                  {LANG_OPTIONS.map((l) => <option key={l.value} value={l.value}>{l.label}</option>)}
+                </select>
+              </div>
+              <div className="field">
+                <label>Giọng</label>
+                <select className="select" value={String(selectedNode.config.voiceProfileId || '')} onChange={(e) => updateConfig('voiceProfileId', e.target.value)}>
+                  <option value="">Giọng Neural theo ngôn ngữ (tự chọn)</option>
+                  {voices.map((v) => <option key={v.id} value={v.id}>Clone: {v.name}</option>)}
+                </select>
+              </div>
+              <label className="row" style={{ gap: 6, fontSize: 12.5 }}>
+                <input type="checkbox" checked={Boolean(selectedNode.config.multiSpeaker)} onChange={(e) => updateConfig('multiSpeaker', e.target.checked)} />
+                Nhiều giọng theo người nói
+              </label>
+              <label className="row" style={{ gap: 6, fontSize: 12.5 }}>
+                <input type="checkbox" checked={selectedNode.config.keepBackground !== false} onChange={(e) => updateConfig('keepBackground', e.target.checked)} />
+                Giữ nhạc nền gốc (tách giọng)
+              </label>
+              <div className="muted" style={{ fontSize: 11 }}>
+                Dùng lời thoại gốc từ node STT / SRT trước đó (không có thì tự nhận dạng từ video), dịch giữ đúng mốc thời gian rồi tạo giọng khớp từng câu. Bật "Dùng audio ngoài" + "Đốt phụ đề" ở node Chuyển mã để ghép vào video.
+              </div>
             </div>
           )}
 
@@ -700,8 +776,7 @@ export function AutomationView() {
               <label>Dịch sang ngôn ngữ</label>
               <select className="select" value={String(selectedNode.config.targetLang || 'Vietnamese')} onChange={(e) => updateConfig('targetLang', e.target.value)}>
                 <option value="Vietnamese">Tiếng Việt</option>
-                <option value="English">English</option>
-                <option value="Chinese">中文</option>
+                {LANG_OPTIONS.filter((l) => l.value !== 'Tiếng Việt').map((l) => <option key={l.value} value={l.value}>{l.label}</option>)}
               </select>
             </div>
           )}

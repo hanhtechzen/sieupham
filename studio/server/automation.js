@@ -5,7 +5,8 @@ const { loadSettings, DATA_DIR, ensureDir } = require('./config');
 const { listDownloadedFiles, startDownload, waitForDownloadJob, getJob: getDownloadJob } = require('./downloader');
 const { listExports, startEdit, waitForEditorJob, getExportsDir, primeSourceInfo } = require('./editor');
 const { createJobStore, INTERRUPTED_NOTE } = require('./jobstore');
-const { generateVoiceover, transcribeMedia, translateSrt, saveSrt, createMovieReview } = require('./voiceover');
+const { generateVoiceover, transcribeMedia, translateSrt, saveSrt, createMovieReview, createAiDubbing, VOICE_CATALOG } = require('./voiceover');
+const { findLanguage, resolveVoiceForLanguage } = require('./languages');
 const { generateText, freeGoogleTranslate } = require('./ai');
 const { getSystemStats, runStorageCleanup } = require('./system');
 const { enqueuePublish, getPublishJob, controlPublishJob } = require('./publishers');
@@ -287,10 +288,12 @@ function executeRun(run) {
           if (cfg.filePath && fs.existsSync(cfg.filePath)) {
             ctx.srtPath = cfg.filePath;
             ctx.srtContent = fs.readFileSync(cfg.filePath, 'utf8');
+            ctx.originalSrt = ctx.srtContent;
             log(`  ✓ Nạp SRT từ file: ${path.basename(cfg.filePath)}`);
           } else if (cfg.text) {
             ctx.text = String(cfg.text);
             ctx.srtContent = String(cfg.text);
+            if (ctx.srtContent.includes('-->')) ctx.originalSrt = ctx.srtContent;
             log(`  ✓ Nạp văn bản đầu vào (${ctx.text.length} ký tự).`);
           }
         } else if (node.type === 'download') {
@@ -332,6 +335,7 @@ function executeRun(run) {
           const saved = saveSrt({ filename: `auto_stt_${Date.now().toString().slice(-5)}.srt`, content: stt.srt });
           ctx.srtPath = saved.path;
           ctx.srtContent = stt.srt;
+          ctx.originalSrt = stt.srt;
           ctx.text = stt.srt;
           run.outputs.push(saved.path);
           log(`  ✓ STT hoàn tất (${stt.provider}) → ${saved.name}`);
@@ -347,6 +351,7 @@ function executeRun(run) {
           const saved = saveSrt({ filename: `auto_trans_${Date.now().toString().slice(-5)}.srt`, content: tr.translated });
           ctx.srtPath = saved.path;
           ctx.srtContent = tr.translated;
+          ctx.targetLang = cfg.targetLang || 'Vietnamese';
           ctx.text = tr.translated;
           run.outputs.push(saved.path);
           log(`  ✓ Dịch xong (${tr.provider}) → ${saved.name}`);
@@ -356,7 +361,7 @@ function executeRun(run) {
             sourceText: ctx.text || ctx.srtContent,
             characterName: cfg.characterName || '',
             storyContext: cfg.storyContext || '',
-            language: cfg.language || 'Tiếng Việt',
+            language: cfg.language || ctx.targetLang || 'Tiếng Việt',
             voice: cfg.voice || 'capcut-hoatngon',
             provider: cfg.provider || 'capcut',
             voiceProfileId: cfg.voiceProfileId || '',
@@ -367,6 +372,35 @@ function executeRun(run) {
           ctx.srtContent = rev.srtContent;
           run.outputs.push(rev.audioPath, rev.srtPath);
           log(`  ✓ Tạo Review phim xong (${rev.ttsProvider}) → ${path.basename(rev.audioPath)}`);
+        } else if (node.type === 'dub') {
+          if (!ctx.videoPath && !ctx.originalSrt) throw new Error(`Node "${node.title}": cần video hoặc phụ đề gốc từ bước trước.`);
+          const targetLang = cfg.targetLang || ctx.targetLang || 'Tiếng Việt';
+          const dub = await createAiDubbing({
+            videoPath: ctx.videoPath,
+            sourceSrt: ctx.originalSrt || '',
+            sourceLang: cfg.sourceLang || 'auto',
+            targetLang,
+            voice: cfg.voice || findLanguage(targetLang).voices.female,
+            provider: cfg.provider || 'edge',
+            voiceProfileId: cfg.voiceProfileId || '',
+            multiSpeaker: Boolean(cfg.multiSpeaker),
+            keepBackground: cfg.keepBackground !== false,
+            addDubSub: true,
+          });
+          // Ready-to-mix master: dub over the separated background when available, else the dub alone.
+          ctx.audioPath = dub.mixedAudioPath || dub.audioPath;
+          ctx.dubHasBackground = Boolean(dub.mixedAudioPath);
+          if (dub.dubSrtPath) ctx.srtPath = dub.dubSrtPath;
+          if (dub.dubbedSrt) {
+            ctx.srtContent = dub.dubbedSrt;
+            ctx.text = dub.dubbedSrt;
+          }
+          ctx.targetLang = targetLang;
+          run.outputs.push(ctx.audioPath);
+          if (dub.dubSrtPath) run.outputs.push(dub.dubSrtPath);
+          for (const w of dub.warnings || []) log(`  ⚠ ${w}`);
+          const spk = (dub.speakers || []).map((x) => `${x.id}→${x.voice}`).join(', ');
+          log(`  ✓ Lồng tiếng ${findLanguage(targetLang).label} xong (${dub.cueCount} câu • ${dub.ttsProvider}${spk ? ` • ${spk}` : ''}) → ${path.basename(ctx.audioPath)}`);
         } else if (node.type === 'tts') {
           const rawText = String(cfg.text || ctx.text || ctx.srtContent || '').trim();
           const clean = rawText
@@ -375,10 +409,18 @@ function executeRun(run) {
             .join(' ')
             .trim();
           if (!clean) throw new Error(`Node "${node.title}": không có văn bản cho TTS.`);
+          const ttsLang = cfg.language || ctx.targetLang || 'Tiếng Việt';
+          const picked = resolveVoiceForLanguage({
+            targetLang: ttsLang,
+            voice: cfg.voice || findLanguage(ttsLang).voices.female,
+            provider: cfg.provider || 'edge',
+            voiceProfileId: cfg.voiceProfileId || '',
+            catalog: VOICE_CATALOG,
+          });
           const tts = await generateVoiceover({
             text: clean,
-            provider: cfg.provider || 'edge',
-            voice: cfg.voice || 'vi-VN-HoaiMyNeural',
+            provider: picked.provider,
+            voice: picked.voice,
             rate: Number(cfg.rate || 0),
             voiceProfileId: cfg.voiceProfileId || '',
           });
@@ -404,7 +446,10 @@ function executeRun(run) {
             filterPreset: cfg.filterPreset || 'none',
             subtitlePath: cfg.burnSrt && ctx.srtPath ? ctx.srtPath : undefined,
             voiceoverPath: cfg.useExternalAudio && ctx.audioPath ? ctx.audioPath : undefined,
-            replaceOriginalAudio: Boolean(cfg.useExternalAudio && ctx.audioPath),
+            // A dub without a separated background keeps the original sound quietly underneath
+            // (music / effects) instead of leaving the dub on silence.
+            replaceOriginalAudio: Boolean(cfg.useExternalAudio && ctx.audioPath) && ctx.dubHasBackground !== false,
+            volume: cfg.useExternalAudio && ctx.audioPath && ctx.dubHasBackground === false ? 0.2 : undefined,
           });
           run.pendingJobs[node.id] = { id: editJob.id, outputName: editJob.outputName };
           persistRuns();

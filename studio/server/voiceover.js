@@ -9,6 +9,7 @@ const { generateText, translateBatchLines, resolveKey, mapLangCode, listProvider
 const { createJobStore } = require('./jobstore');
 const { protectTerms, enforceTargets } = require('./glossary');
 const { recordUsage } = require('./usage');
+const { resolveVoiceForLanguage, findLanguage } = require('./languages');
 const { separateAudio, mixDubOverBackground } = require('./audio_separation');
 const { detectSpeakers, assignSpeakerVoices } = require('./diarize');
 
@@ -29,6 +30,14 @@ const VOICE_CATALOG = {
     { id: 'zh-CN-YunxiNeural', label: 'Yunxi 云希 (Nam Review) - zh-CN', lang: 'zh' },
     { id: 'ja-JP-NanamiNeural', label: 'Nanami (Female) - ja-JP', lang: 'ja' },
     { id: 'ko-KR-SunHiNeural', label: 'SunHi (Female) - ko-KR', lang: 'ko' },
+    { id: 'ja-JP-KeitaNeural', label: 'Keita (Male) - ja-JP', lang: 'ja' },
+    { id: 'ko-KR-InJoonNeural', label: 'InJoon (Male) - ko-KR', lang: 'ko' },
+    { id: 'es-MX-DaliaNeural', label: 'Dalia (Mujer) - es-MX', lang: 'es-MX' },
+    { id: 'es-MX-JorgeNeural', label: 'Jorge (Hombre) - es-MX', lang: 'es-MX' },
+    { id: 'es-ES-ElviraNeural', label: 'Elvira (Mujer) - es-ES', lang: 'es' },
+    { id: 'es-ES-AlvaroNeural', label: 'Álvaro (Hombre) - es-ES', lang: 'es' },
+    { id: 'pt-BR-FranciscaNeural', label: 'Francisca (Mulher) - pt-BR', lang: 'pt-BR' },
+    { id: 'pt-BR-AntonioNeural', label: 'Antônio (Homem) - pt-BR', lang: 'pt-BR' },
   ],
   capcut: [
     { id: 'capcut-hoatngon', label: 'Cô Gái Hoạt Ngôn (Review nhanh) - vi-VN', baseVoice: 'vi-VN-HoaiMyNeural', rate: '+14%', pitch: '+0Hz' },
@@ -43,6 +52,8 @@ const VOICE_CATALOG = {
     { id: 'zh-CN', label: '中文 (Google) - zh-CN' },
     { id: 'ja', label: '日本語 (Google) - ja-JP' },
     { id: 'ko', label: '한국어 (Google) - ko-KR' },
+    { id: 'es', label: 'Español (Google) - es' },
+    { id: 'pt-BR', label: 'Português (Google) - pt-BR' },
   ],
   local: [
     { id: 'vieneu', label: 'VieNeu-TTS v3 Turbo (Local Offline)' },
@@ -841,6 +852,19 @@ async function translateSrt({ content, targetLang = 'Vietnamese', mode = 'online
   return { translated: rebuilt.trim(), provider: res.provider };
 }
 
+/**
+ * Voice + provider able to speak `targetLang`. English keeps the CapCut recap narrator for CapCut
+ * voices (previous behaviour); other languages swap a mismatched voice for that language's Edge voice.
+ */
+function pickVoiceForLanguage({ targetLang, voice, provider, voiceProfileId }) {
+  const baseProvider = voiceProfileId ? 'clone' : provider || 'capcut';
+  if (!voiceProfileId && findLanguage(targetLang).key === 'en' && /^capcut-/.test(String(voice || ''))) {
+    return { voice: 'capcut-en-recap', provider: 'capcut' };
+  }
+  const r = resolveVoiceForLanguage({ targetLang, voice, provider: baseProvider, voiceProfileId, catalog: VOICE_CATALOG });
+  return { voice: r.voice, provider: r.provider };
+}
+
 function buildTimedSrtFromScript(script, totalDurationSec = 15) {
   const sentences = script
     .split(/(?<=[.!?…])\s+|\r?\n+/)
@@ -900,9 +924,11 @@ Ngữ cảnh cốt truyện: ${storyContext || 'Phim ngắn kịch tính, cao tr
 ${includeQuotes ? 'Có lồng ghép 1-2 câu thoại đắt giá trích dẫn từ nhân vật.' : ''}
 Nội dung/phụ đề gốc của phim: ${extractedSource || '(Chưa trích được phụ đề gốc, hãy viết lời dẫn mở đầu lôi cuốn theo bối cảnh trên)'}`;
 
+  let aiScript = false;
   try {
     const aiRes = await generateText({ prompt });
     script = aiRes.text;
+    aiScript = true;
   } catch {
     const hero = characterName || 'nhân vật chính';
     const ctx = storyContext || 'một biến cố không ai ngờ tới đã đảo lộn hoàn toàn cục diện';
@@ -915,11 +941,23 @@ Nội dung/phụ đề gốc của phim: ${extractedSource || '(Chưa trích đ�
     ].join(' ');
   }
 
-  const useProvider = voiceProfileId ? 'clone' : provider || 'capcut';
+  // The offline fallback script is Vietnamese: translate it when another language was requested.
+  const reviewLang = findLanguage(language);
+  if (!aiScript && reviewLang.key !== 'vi') {
+    try {
+      const tr = await translateBatchLines([script], reviewLang.llmName, 'google-translate', 'Vietnamese');
+      if (tr.lines[0]) script = tr.lines[0];
+    } catch {
+      // keep the Vietnamese fallback
+    }
+  }
+
+  const picked = pickVoiceForLanguage({ targetLang: language, voice, provider, voiceProfileId });
+  const useProvider = picked.provider;
   const tts = await generateVoiceover({
     text: script,
     provider: useProvider,
-    voice: language === 'English' && !voiceProfileId ? 'capcut-en-recap' : voice,
+    voice: picked.voice,
     voiceProfileId,
   });
 
@@ -1231,7 +1269,8 @@ async function createAiDubbing({
   // 2. Translate dialogue line-by-line preserving timestamps
   const tr = await translateSrt({
     content: originalSrt,
-    targetLang: targetLang || 'Vietnamese',
+    // Canonical name ("Spanish (Latin America)", "Brazilian Portuguese"…) for LLMs and Google codes.
+    targetLang: findLanguage(targetLang || 'Vietnamese').llmName,
     mode: 'online',
     provider: 'auto',
     sourceLang: sourceLang || 'auto',
@@ -1246,14 +1285,14 @@ async function createAiDubbing({
   }
   let dubSrtPath = '';
   if (addDubSub) {
-    dubSrtPath = path.join(targetDir, `dub_vi_${stamp}.srt`);
+    dubSrtPath = path.join(targetDir, `dub_${findLanguage(targetLang).key}_${stamp}.srt`);
     fs.writeFileSync(dubSrtPath, dubbedSrt, 'utf8');
   }
 
   // 4. Generate timestamp-synced per-cue audio segments (up to 200 segments, 10x parallel with retry!)
   const cues = parseDetailedSrt(dubbedSrt);
-  const useProvider = voiceProfileId ? 'clone' : provider || 'capcut';
-  const useVoice = targetLang === 'English' && !voiceProfileId ? 'capcut-en-recap' : voice;
+  // The voice must speak the target language (e.g. Spanish text is never read by a Vietnamese voice).
+  const { voice: useVoice, provider: useProvider } = pickVoiceForLanguage({ targetLang, voice, provider, voiceProfileId });
   const usedProviders = new Set();
   let finalAudioPath = '';
   const segDir = path.join(targetDir, `segments_${stamp}`);

@@ -2655,6 +2655,9 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
                   <select className="select" value={dubLang} onChange={(e) => setDubLang(e.target.value)}>
                     <option value="Tiếng Việt">Tiếng Việt</option>
                     <option value="English">English</option>
+                    <option value="Spanish (Latin America)">Español (Latinoamérica)</option>
+                    <option value="Spanish (Spain)">Español (España)</option>
+                    <option value="Brazilian Portuguese">Português (Brasil)</option>
                   </select>
                 </div>
                 <div className="field">
@@ -2765,6 +2768,9 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
                   <select className="select" value={reviewLang} onChange={(e) => setReviewLang(e.target.value)}>
                     <option value="Tiếng Việt">Tiếng Việt</option>
                     <option value="English">English</option>
+                    <option value="Spanish (Latin America)">Español (Latinoamérica)</option>
+                    <option value="Spanish (Spain)">Español (España)</option>
+                    <option value="Brazilian Portuguese">Português (Brasil)</option>
                   </select>
                 </div>
                 <div className="field">

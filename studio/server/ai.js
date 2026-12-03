@@ -216,6 +216,8 @@ function mapLangCode(lang) {
   const l = String(lang || 'vi').toLowerCase();
   if (l.includes('viet') || l === 'vi') return 'vi';
   if (l.includes('eng') || l === 'en') return 'en';
+  if (/spanish|español|espanol|tây ban nha|mexic|latin|^es(-|$)/.test(l)) return 'es';
+  if (/portug|bồ đào nha|brazil|brasil|^pt(-|$)/.test(l)) return 'pt';
   if (l.includes('zh') || l.includes('chin') || l.includes('trung')) return 'zh-CN';
   if (l.includes('ja') || l.includes('jap') || l.includes('nhật')) return 'ja';
   if (l.includes('ko') || l.includes('kor') || l.includes('hàn')) return 'ko';
