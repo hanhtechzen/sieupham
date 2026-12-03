@@ -3,7 +3,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { loadSettings, DATA_DIR, ensureDir } = require('./config');
 const { listDownloadedFiles, startDownload, waitForDownloadJob, getJob: getDownloadJob } = require('./downloader');
-const { listExports, startEdit, waitForEditorJob, getExportsDir } = require('./editor');
+const { listExports, startEdit, waitForEditorJob, getExportsDir, primeSourceInfo } = require('./editor');
 const { createJobStore, INTERRUPTED_NOTE } = require('./jobstore');
 const { generateVoiceover, transcribeMedia, translateSrt, saveSrt, createMovieReview } = require('./voiceover');
 const { generateText, freeGoogleTranslate } = require('./ai');
@@ -296,14 +296,24 @@ function executeRun(run) {
         } else if (node.type === 'download') {
           const url = String(cfg.url || '').trim();
           if (!url) throw new Error(`Node "${node.title}": chưa nhập URL cần tải.`);
+          // Re-attach to the download this node started before a restart, but only while that job
+          // can still succeed; a failed / cancelled / removed job means "download again".
           const prevId = run.pendingJobs[node.id];
-          const dlJob = prevId && getDownloadJob(prevId)
+          const prevJob = prevId ? getDownloadJob(prevId) : null;
+          const reusable = prevJob && !['error', 'cancelled'].includes(prevJob.status);
+          const dlJob = reusable
             ? { id: prevId }
             : startDownload({ url, mode: cfg.mode || 'video', quality: cfg.quality || 'best', writeSubs: Boolean(cfg.writeSubs) });
           run.pendingJobs[node.id] = dlJob.id;
           persistRuns();
           log(`  ⏳ Đang tải từ ${url} (Job ${dlJob.id})...`);
-          const done = await waitForDownloadJob(dlJob.id, STEP_TIMEOUT_MS);
+          let done;
+          try {
+            done = await waitForDownloadJob(dlJob.id, STEP_TIMEOUT_MS);
+          } catch (e) {
+            delete run.pendingJobs[node.id];
+            throw e;
+          }
           if (done.outputPath) ctx.videoPath = done.outputPath;
           else {
             const latest = listDownloadedFiles()[0];
@@ -382,6 +392,7 @@ function executeRun(run) {
           const isShorts = quality.includes('9:16') || quality === 'shorts_9_16';
           const resolution = isShorts ? '1080x1920' : quality.includes('720') ? '1280x720' : '1920x1080';
           const prevRender = run.pendingJobs[node.id];
+          if (!prevRender) await primeSourceInfo(target);
           const editJob = prevRender ? prevRender : startEdit({
             action: 'studio_export',
             inputPath: target,

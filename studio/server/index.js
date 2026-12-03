@@ -46,6 +46,7 @@ const {
   listBuiltInSfx,
   listLibraryAssets,
   getExportsDir,
+  primeSourceInfo,
 } = require('./editor');
 const {
   VOICE_CATALOG,
@@ -432,8 +433,9 @@ app.post('/api/editor/probe', async (req, res) => {
   }
 });
 
-app.post('/api/editor/run', (req, res) => {
+app.post('/api/editor/run', async (req, res) => {
   try {
+    if (req.body?.inputPath) await primeSourceInfo(String(req.body.inputPath));
     res.status(201).json(startEdit(req.body || {}));
   } catch (err) {
     res.status(400).json({ error: err.message });

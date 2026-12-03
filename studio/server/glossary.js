@@ -95,11 +95,28 @@ function escapeRe(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+// Scripts written without spaces: a term there may sit anywhere inside a run of characters.
+const NO_SPACE_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u;
+const WORD_CHAR = /[\p{L}\p{N}\p{M}_]/u;
+
+/**
+ * Regex for a glossary term. Terms that start / end with a letter or digit of a spaced script
+ * (Latin, Vietnamese, Cyrillic, Hangul…) only match whole words, so "Lin" does not hit "Linh"
+ * or "Berlin"; Chinese / Japanese / Thai terms still match inside text.
+ */
+function termRegex(term, caseSensitive, extraFlags = 'g') {
+  const s = String(term || '');
+  const first = s.slice(0, [...s][0]?.length || 0);
+  const last = [...s].pop() || '';
+  const startBoundary = WORD_CHAR.test(first) && !NO_SPACE_SCRIPT.test(first) ? '(?<![\\p{L}\\p{N}\\p{M}_])' : '';
+  const endBoundary = WORD_CHAR.test(last) && !NO_SPACE_SCRIPT.test(last) ? '(?![\\p{L}\\p{N}\\p{M}_])' : '';
+  return new RegExp(`${startBoundary}${escapeRe(s)}${endBoundary}`, `${extraFlags}u${caseSensitive ? '' : 'i'}`);
+}
+
 /** Only the terms that actually occur in the given text (keeps LLM prompts short). */
 function relevantEntries(text, scope = 'all') {
   const hay = String(text || '');
-  const lower = hay.toLowerCase();
-  return entriesFor(scope).filter((e) => (e.caseSensitive ? hay.includes(e.source) : lower.includes(e.source.toLowerCase())));
+  return entriesFor(scope).filter((e) => termRegex(e.source, e.caseSensitive, '').test(hay));
 }
 
 /** Instruction block appended to LLM translation prompts. Empty string when nothing applies. */
@@ -121,7 +138,7 @@ function protectTerms(lines, scope = 'all') {
   const protectedLines = lines.map((line) => {
     let out = String(line || '');
     for (const { token, entry } of tokens) {
-      out = out.replace(new RegExp(escapeRe(entry.source), entry.caseSensitive ? 'g' : 'gi'), token);
+      out = out.replace(termRegex(entry.source, entry.caseSensitive), token);
     }
     return out;
   });
@@ -145,7 +162,15 @@ function enforceTargets(lines, sourceLines, scope = 'all') {
     let out = String(line || '');
     for (const e of rel) {
       if (e.source.toLowerCase() === e.target.toLowerCase()) continue;
-      out = out.replace(new RegExp(escapeRe(e.source), e.caseSensitive ? 'g' : 'gi'), e.target);
+      // Hide correct target occurrences first: when the target contains the source
+      // ("Kim" -> "Ông Kim"), replacing inside it would produce "Ông Ông Kim".
+      const kept = [];
+      out = out.replace(termRegex(e.target, e.caseSensitive), (m) => {
+        kept.push(m);
+        return `\u0000${kept.length - 1}\u0000`;
+      });
+      out = out.replace(termRegex(e.source, e.caseSensitive), e.target);
+      out = out.replace(/\u0000(\d+)\u0000/g, (_, i) => kept[Number(i)]);
     }
     return out;
   });
