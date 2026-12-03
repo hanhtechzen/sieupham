@@ -42,7 +42,10 @@
       "electron/**/*",
       "server/**/*",
       "assets/**/*",
-      ".tools/**/*",
+      ".tools/*.exe",
+      ".tools/node-v22.14.0-win-x64/**/*",
+      "!.tools/py-ai/**/*",
+      "!.tools/python/**/*",
       "package.json",
       "!server/**/__pycache__/**"
     ],

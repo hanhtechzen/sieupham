@@ -3,12 +3,8 @@ setlocal
 title N3ON Studio v2.0 Desktop Launcher
 cd /d "%~dp0"
 
-set "ELECTRON_BIN=%~dp0node_modules\electron\dist\electron.exe"
-if exist "%ELECTRON_BIN%" (
-  echo [N3ON Studio] Dang mo ung dung Desktop (Electron)...
-  start "" "%ELECTRON_BIN%" "%~dp0."
-  exit /b 0
-)
+rem Thu tu: tim Node -> cai thu vien -> build giao dien -> moi mo Electron / trinh duyet.
+rem (Mo Electron truoc khi co dist\index.html se ra cua so trang "Cannot GET /".)
 
 rem Node: ban dong goi trong .tools, neu khong co thi dung Node da cai tren may (PATH).
 set "NODE_BIN=%~dp0.tools\node-v22.14.0-win-x64\node.exe"
@@ -41,6 +37,13 @@ if not exist "%~dp0dist\index.html" (
     pause
     exit /b 1
   )
+)
+
+set "ELECTRON_BIN=%~dp0node_modules\electron\dist\electron.exe"
+if exist "%ELECTRON_BIN%" (
+  echo [N3ON Studio] Dang mo ung dung Desktop ^(Electron^)...
+  start "" "%ELECTRON_BIN%" "%~dp0."
+  exit /b 0
 )
 
 echo [N3ON Studio] Dang khoi dong backend server...
