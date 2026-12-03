@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronLeft,
   Save,
@@ -43,9 +43,17 @@ import {
   Mic,
   Minimize2,
   Check,
+  RefreshCw,
+  SlidersHorizontal,
+  LayoutTemplate,
+  Files,
 } from 'lucide-react';
+import { useUndoHistory } from '../hooks/useUndoHistory';
 import { api, DownloadedFile, EditorJob, VoiceProfile } from '../api';
+import { editorExtraApi, pickPresetValues } from '../api/editorExtra';
 import { WatermarkModal, WatermarkConfig, RemoveWatermarkBox, DEFAULT_WATERMARK_CONFIG } from './WatermarkModal';
+import { PresetManager } from './PresetManager';
+import { BatchExportModal } from './BatchExportModal';
 
 interface Props {
   projectId?: string;
@@ -66,6 +74,8 @@ interface EditorSubCue {
   audioPath?: string;
   audioName?: string;
   audioDurSec?: number;
+  /** Speaker label from multi-speaker dubbing (e.g. "S1"). */
+  speaker?: string;
 }
 
 type LayerKey = 'sub' | 'audio' | 'video';
@@ -305,7 +315,13 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
   const [dubAddOrigSub, setDubAddOrigSub] = useState(false);
   const [dubAddDubSub, setDubAddDubSub] = useState(true);
   const [dubAutoCheSub, setDubAutoCheSub] = useState(true);
+  const [dubKeepBg, setDubKeepBg] = useState(false);
+  const [dubMultiSpeaker, setDubMultiSpeaker] = useState(false);
   const [dubOutputDir, setDubOutputDir] = useState('');
+
+  // Export presets & batch export
+  const [presetOpen, setPresetOpen] = useState(false);
+  const [batchOpen, setBatchOpen] = useState(false);
   const [dubBusy, setDubBusy] = useState(false);
   const [dubNeedsSync, setDubNeedsSync] = useState(false);
   const [syncBusy, setSyncBusy] = useState(false);
@@ -335,6 +351,128 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
   const scrubbingRef = useRef(false);
   const dragCueRef = useRef<{ id: string; mode: 'move' | 'trimL' | 'trimR'; startX: number; origStart: number; origEnd: number; trackWidth: number } | null>(null);
   const dragOverlayRef = useRef<{ kind: 'chesub' | 'sub'; startY: number; origVal: number; stageH: number } | null>(null);
+
+  // ---------- Undoable document state (also what "Lưu" persists) ----------
+  const clipsFileRef = useRef<string>(initialFilePath || '');
+  const docState = useMemo(
+    () => ({
+      selectedFile, voiceoverFile, bgmFile, subtitleFile, subtitleCues, layerOrder, layerNames,
+      subFontName, subFontSize, subLineHeight, subColor, subOutline, subBg, subPresetId, subMarginV,
+      resolution, aspectFill, cropPreset, filterPreset, brightness, contrast, saturation, effectPreset, transitionPreset,
+      watermarkOn, watermarkText, wmConfig, removeWmOn, removeWmBoxes, cheSubOn, cheSubY, cheSubH,
+      overlayText, overlayFontSize, overlayColor, overlayY, trimStart, trimEnd,
+      muteOriginal, replaceOrigAudio, voiceVolume, bgmVolume,
+      speed, volume, opacity, scale, rotate, posX, posY, videoClips,
+    }),
+    [
+      selectedFile, voiceoverFile, bgmFile, subtitleFile, subtitleCues, layerOrder, layerNames,
+      subFontName, subFontSize, subLineHeight, subColor, subOutline, subBg, subPresetId, subMarginV,
+      resolution, aspectFill, cropPreset, filterPreset, brightness, contrast, saturation, effectPreset, transitionPreset,
+      watermarkOn, watermarkText, wmConfig, removeWmOn, removeWmBoxes, cheSubOn, cheSubY, cheSubH,
+      overlayText, overlayFontSize, overlayColor, overlayY, trimStart, trimEnd,
+      muteOriginal, replaceOrigAudio, voiceVolume, bgmVolume,
+      speed, volume, opacity, scale, rotate, posX, posY, videoClips,
+    ]
+  );
+  type EditorDocState = typeof docState;
+  const docKey = useMemo(() => JSON.stringify(docState), [docState]);
+
+  const applyDocState = useCallback((raw: Partial<EditorDocState> | Record<string, unknown>) => {
+    const s = raw as Record<string, unknown>;
+    // Only accept values whose JS type matches the editor's own field (project files may be old / partial).
+    const ok = (k: keyof EditorDocState) => {
+      const v = s[k as string];
+      if (v === undefined || v === null) return false;
+      const cur = docStateRef.current[k] as unknown;
+      if (Array.isArray(cur)) return Array.isArray(v);
+      return typeof v === typeof cur;
+    };
+    const set = <K extends keyof EditorDocState>(k: K, setter: (v: EditorDocState[K]) => void) => {
+      if (ok(k)) setter(s[k as string] as EditorDocState[K]);
+    };
+    set('selectedFile', (v) => { setSelectedFile(v); setHighlightedBinPath(v); });
+    set('voiceoverFile', setVoiceoverFile);
+    set('bgmFile', setBgmFile);
+    set('subtitleFile', setSubtitleFile);
+    set('subtitleCues', (v) => setSubtitleCues((v as EditorSubCue[]).map(normalizeCueDuration)));
+    set('layerOrder', setLayerOrder);
+    set('layerNames', setLayerNames);
+    set('subFontName', setSubFontName);
+    set('subFontSize', setSubFontSize);
+    set('subLineHeight', setSubLineHeight);
+    set('subColor', setSubColor);
+    set('subOutline', setSubOutline);
+    set('subBg', setSubBg);
+    set('subPresetId', setSubPresetId);
+    set('subMarginV', setSubMarginV);
+    set('resolution', setResolution);
+    set('aspectFill', setAspectFill);
+    set('cropPreset', setCropPreset);
+    set('filterPreset', setFilterPreset);
+    set('brightness', setBrightness);
+    set('contrast', setContrast);
+    set('saturation', setSaturation);
+    set('effectPreset', setEffectPreset);
+    set('transitionPreset', setTransitionPreset);
+    set('watermarkOn', setWatermarkOn);
+    set('watermarkText', setWatermarkText);
+    set('wmConfig', setWmConfig);
+    set('removeWmOn', setRemoveWmOn);
+    set('removeWmBoxes', setRemoveWmBoxes);
+    set('cheSubOn', setCheSubOn);
+    set('cheSubY', setCheSubY);
+    set('cheSubH', setCheSubH);
+    set('overlayText', setOverlayText);
+    set('overlayFontSize', setOverlayFontSize);
+    set('overlayColor', setOverlayColor);
+    set('overlayY', setOverlayY);
+    set('trimStart', setTrimStart);
+    set('trimEnd', setTrimEnd);
+    set('muteOriginal', setMuteOriginal);
+    set('replaceOrigAudio', setReplaceOrigAudio);
+    set('voiceVolume', setVoiceVolume);
+    set('bgmVolume', setBgmVolume);
+    set('speed', setSpeed);
+    set('volume', setVolume);
+    set('opacity', setOpacity);
+    set('scale', setScale);
+    set('rotate', setRotate);
+    set('posX', setPosX);
+    set('posY', setPosY);
+    set('videoClips', (v) => {
+      setVideoClips(v);
+      // The restored cuts belong to the restored video: keep them when its metadata reloads.
+      clipsFileRef.current = typeof s.selectedFile === 'string' ? (s.selectedFile as string) : docStateRef.current.selectedFile;
+    });
+    // Selections may point at cues / clips that no longer exist after an undo.
+    setSelectedCueId((id) => (id && Array.isArray(s.subtitleCues) && !(s.subtitleCues as EditorSubCue[]).some((c) => c.id === id) ? null : id));
+    setSelectedVideoClipId((id) => (id && Array.isArray(s.videoClips) && !(s.videoClips as Array<{ id: string }>).some((c) => c.id === id) ? null : id));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const docStateRef = useRef(docState);
+  docStateRef.current = docState;
+
+  const history = useUndoHistory(docState, docKey, applyDocState, {
+    limit: 150,
+    isInteracting: () => Boolean(dragCueRef.current || dragOverlayRef.current),
+  });
+
+  const handleUndo = () => {
+    if (history.undo()) {
+      setDubNeedsSync(true);
+      setMsg(`Đã hoàn tác (còn ${history.undoCount > 0 ? history.undoCount - 1 : 0} bước).`);
+    } else {
+      setMsg('Không còn thao tác nào để hoàn tác.');
+    }
+  };
+  const handleRedo = () => {
+    if (history.redo()) {
+      setDubNeedsSync(true);
+      setMsg('Đã làm lại thao tác.');
+    } else {
+      setMsg('Không còn thao tác nào để làm lại.');
+    }
+  };
 
   const loadAll = async () => {
     try {
@@ -371,26 +509,11 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
         .loadProjectState(projectId)
         .then(({ state }) => {
           if (!state) return;
-          if (!initialFilePath && typeof state.selectedFile === 'string') {
-            setSelectedFile(state.selectedFile);
-            setHighlightedBinPath(state.selectedFile);
-          }
-          if (typeof state.voiceoverFile === 'string') setVoiceoverFile(state.voiceoverFile);
-          if (typeof state.bgmFile === 'string') setBgmFile(state.bgmFile);
-          if (typeof state.subtitleFile === 'string') setSubtitleFile(state.subtitleFile);
-          if (Array.isArray(state.subtitleCues)) {
-            setSubtitleCues((state.subtitleCues as EditorSubCue[]).map(normalizeCueDuration));
-          }
-          if (typeof state.subColor === 'string') setSubColor(state.subColor);
-          if (typeof state.subFontSize === 'number') setSubFontSize(state.subFontSize);
-          if (typeof state.resolution === 'string') setResolution(state.resolution);
-          if (typeof state.filterPreset === 'string') setFilterPreset(state.filterPreset);
-          if (typeof state.effectPreset === 'string') setEffectPreset(state.effectPreset);
-          if (typeof state.overlayText === 'string') setOverlayText(state.overlayText);
-          if (typeof state.watermarkOn === 'boolean') setWatermarkOn(state.watermarkOn);
-          if (typeof state.cheSubOn === 'boolean') setCheSubOn(state.cheSubOn);
-          if (typeof state.speed === 'number') setSpeed(state.speed);
-          if (typeof state.volume === 'number') setVolume(state.volume);
+          const restored: Record<string, unknown> = { ...state };
+          if (initialFilePath) delete restored.selectedFile;
+          history.absorb(1500);
+          applyDocState(restored);
+          setTimeout(() => history.reset(), 0);
         })
         .catch(() => {});
     }
@@ -457,6 +580,13 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && !e.altKey && (e.key.toLowerCase() === 'z' || e.key.toLowerCase() === 'y')) {
+        e.preventDefault();
+        if (e.key.toLowerCase() === 'y' || e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
       if (e.shiftKey && e.key.toLowerCase() === 'a' && subtitleCues.length > 0) {
         e.preventDefault();
         setSelectAllSubs(true);
@@ -473,7 +603,7 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [subtitleCues, selectedCueId, subLayerLocked, selectedVideoClipId, layer2Locked, videoClips, playing]);
+  }, [subtitleCues, selectedCueId, subLayerLocked, selectedVideoClipId, layer2Locked, videoClips, playing, history.version, docKey]);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -494,7 +624,8 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
   }, [speed, volume, muteOriginal, voiceoverFile, replaceOrigAudio, layer1Muted, layer1Hidden, voiceVolume]);
 
   useEffect(() => {
-    const running = jobs.some((j) => j.status === 'running');
+    // Renders may wait in the queue (max 2 concurrent, e.g. behind a batch export).
+    const running = jobs.some((j) => j.status === 'running' || (j.status as string) === 'queued');
     if (!running) return;
     const t = setInterval(loadAll, 1800);
     return () => clearInterval(t);
@@ -801,47 +932,7 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
 
   const handleSaveProject = async () => {
     try {
-      const res = await api.saveProjectState(projectId, {
-        selectedFile,
-        voiceoverFile,
-        bgmFile,
-        subtitleFile,
-        subtitleCues,
-        subColor,
-        subFontSize,
-        subOutline,
-        resolution,
-        aspectFill,
-        cropPreset,
-        filterPreset,
-        brightness,
-        contrast,
-        saturation,
-        effectPreset,
-        transitionPreset,
-        watermarkOn,
-        watermarkText,
-        cheSubOn,
-        cheSubY,
-        cheSubH,
-        overlayText,
-        overlayFontSize,
-        overlayColor,
-        overlayY,
-        trimStart,
-        trimEnd,
-        speed,
-        volume,
-        opacity,
-        scale,
-        rotate,
-        posX,
-        posY,
-        muteOriginal,
-        replaceOrigAudio,
-        voiceVolume,
-        bgmVolume,
-      });
+      const res = await api.saveProjectState(projectId, { ...docState } as unknown as Record<string, unknown>);
       setMsg(`Đã lưu dự án lúc ${new Date(res.savedAt).toLocaleTimeString('vi-VN')}.`);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Lỗi lưu dự án.');
@@ -856,57 +947,11 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
     setErr(null);
     setMsg('Đang render xuất video đầy đủ hiệu ứng, màu, phụ đề & giọng lồng...');
     try {
-      const job = await api.editorRun({
-        action: 'studio_export',
+      // The server maps the editor document to studio_export options (same mapping as "Xuất hàng loạt").
+      const job = await editorExtraApi.exportDoc({
         inputPath: selectedFile,
-        resolution,
-        aspectFill,
-        cropPreset,
-        filterPreset,
-        brightness,
-        contrast,
-        saturation,
-        effectPreset,
-        transitionPreset,
-        watermarkOn: wmConfig.enabled || watermarkOn,
-        watermarkText: wmConfig.text || (watermarkOn ? watermarkText : ''),
-        watermarkConfig: wmConfig,
-        removeWatermarkOn: removeWmOn,
-        removeWatermarks: removeWmOn ? removeWmBoxes : [],
-        cheSub: cheSubOn,
-        cheSubRect: { x: 4, y: cheSubY, w: 92, h: cheSubH },
-        overlayText,
-        overlayFontSize,
-        overlayColor,
-        overlayY,
-        startTime: videoClips.length > 1 ? undefined : trimStart > 0 ? secToHMS(trimStart) : undefined,
-        endTime: videoClips.length > 1 ? undefined : trimEnd > trimStart ? secToHMS(trimEnd) : undefined,
-        videoClips:
-          videoClips.length > 1 || (videoClips.length === 1 && (videoClips[0].startSec > 0.2 || videoClips[0].endSec < duration - 0.5))
-            ? videoClips.map((c) => ({ startSec: c.startSec, endSec: c.endSec }))
-            : undefined,
-        speed,
-        volume: !layer1Muted && !layer1Hidden && voiceoverFile && !replaceOrigAudio ? Math.min(volume, 0.28) : volume,
-        opacity,
-        scale,
-        rotate,
-        posX,
-        posY,
-        muteOriginal,
-        replaceOriginalAudio: replaceOrigAudio,
-        voiceoverPath: !layer1Muted && !layer1Hidden && voiceoverFile ? voiceoverFile : undefined,
-        bgmPath: bgmFile || undefined,
-        voiceVolume,
-        bgmVolume,
-        subtitlePath: !subLayerHidden && subtitleCues.length === 0 && subtitleFile ? subtitleFile : undefined,
-        subtitleCues: !subLayerHidden && subtitleCues.length > 0 ? subtitleCues : undefined,
-        subtitleStyle: {
-          fontName: subFontName,
-          fontSize: subFontSize,
-          fontColor: subColor,
-          outlineColor: subOutline,
-          marginV: subMarginV,
-        },
+        doc: docState as unknown as Record<string, unknown>,
+        flags: { voiceLayerOff: layer1Muted || layer1Hidden, subLayerHidden, durationSec: duration },
       });
       setExportModalJobId(job.id);
       setMsg(`Đang render (${job.encoder || 'FFmpeg'}): ${job.outputName}`);
@@ -937,8 +982,16 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
         addDubSub: dubAddDubSub,
         autoCheSub: dubAutoCheSub,
         outputDir: dubOutputDir || undefined,
+        keepBackground: dubKeepBg || undefined,
+        multiSpeaker: dubMultiSpeaker || undefined,
       });
       setVoiceoverFile(res.audioPath);
+      if (res.backgroundPath) {
+        // Dub sits on the clean instrumental stem instead of the ducked original mix.
+        setBgmFile(res.backgroundPath);
+        setBgmVolume(1.0);
+        setReplaceOrigAudio(true);
+      }
       if (res.dubSrtPath) setSubtitleFile(res.dubSrtPath);
       const rawCues = res.cues?.length ? res.cues : parseSrtToEditorCues(res.dubbedSrt || '');
       const loadedCues = rawCues.map(normalizeCueDuration);
@@ -952,7 +1005,16 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
       if (res.autoCheSub) setCheSubOn(true);
       setDubOpen(false);
       const firstAt = loadedCues[0] ? ` (câu đầu ở ${secToMMSS(loadedCues[0].startSec)})` : '';
-      setMsg(`Lồng tiếng AI xong (${res.cueCount} câu${firstAt} • ${res.ttsProvider}) — bấm Play để nghe ngay!`);
+      const bgNote = res.backgroundPath
+        ? ' • đã tách nhạc nền gốc vào layer nhạc nền'
+        : dubKeepBg
+          ? ' • không tách được nhạc nền, giữ âm gốc nhỏ'
+          : '';
+      const spkNote = res.speakers?.length
+        ? ` • ${res.speakers.length} người nói${res.speakerProvider ? ` (${res.speakerProvider})` : ''}: ${res.speakers.map((s) => `${s.id} → ${s.voice} (${s.cueCount} câu)`).join(', ')}`
+        : '';
+      setMsg(`Lồng tiếng AI xong (${res.cueCount} câu${firstAt} • ${res.ttsProvider})${bgNote}${spkNote} — bấm Play để nghe ngay!`);
+      if (res.warnings?.length) setErr(`Lưu ý: ${res.warnings.join(' • ')}`);
       loadAll();
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Lỗi chạy Lồng tiếng AI.');
@@ -1011,6 +1073,15 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
   };
 
   const selectedName = selectedFile ? selectedFile.split(/[\\/]/).pop() : 'Chưa chọn tệp';
+  const presetValues = pickPresetValues(docState as unknown as Record<string, unknown>);
+  const batchVideos: DownloadedFile[] = (() => {
+    const seen = new Set<string>();
+    return [...files, ...exportsList.filter((f) => /\.(mp4|mkv|webm|mov)$/i.test(f.ext))].filter((f) => {
+      if (seen.has(f.path)) return false;
+      seen.add(f.path);
+      return true;
+    });
+  })();
   const audioExports = exportsList.filter((f) => /\.(mp3|wav|m4a)$/i.test(f.ext));
   const subExports = exportsList.filter((f) => /\.(srt|ass)$/i.test(f.ext));
 
@@ -1130,12 +1201,24 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
             <option value="1280x720">HD • 1280 × 720</option>
             <option value="1080x1080">Vuông • 1080 × 1080</option>
           </select>
-          <button className="btn icon-btn" title="Đặt lại cấu hình" onClick={() => { setSpeed(1); setVolume(1); setOpacity(1); setScale(1); setRotate(0); setPosX(0.5); setPosY(0.5); setBrightness(0); setContrast(1); setSaturation(1); }}>
+          <button className="btn icon-btn" title={`Hoàn tác (Ctrl+Z)${history.undoCount ? ` • ${history.undoCount} bước` : ''}`} disabled={!history.canUndo} onClick={handleUndo}>
             <Undo2 size={14} />
           </button>
-          <button className="btn icon-btn" title="Làm mới danh sách" onClick={loadAll}><Redo2 size={14} /></button>
+          <button className="btn icon-btn" title={`Làm lại (Ctrl+Y / Ctrl+Shift+Z)${history.redoCount ? ` • ${history.redoCount} bước` : ''}`} disabled={!history.canRedo} onClick={handleRedo}>
+            <Redo2 size={14} />
+          </button>
+          <button className="btn icon-btn" title="Đặt lại cấu hình biến đổi & màu (có thể hoàn tác)" onClick={() => { setSpeed(1); setVolume(1); setOpacity(1); setScale(1); setRotate(0); setPosX(0.5); setPosY(0.5); setBrightness(0); setContrast(1); setSaturation(1); }}>
+            <SlidersHorizontal size={14} />
+          </button>
+          <button className="btn icon-btn" title="Làm mới danh sách tệp & job" onClick={loadAll}><RefreshCw size={14} /></button>
           <button className="btn" onClick={handleSaveProject}><Save size={14} /> Lưu</button>
           <button className="btn" onClick={() => setHelpOpen((v) => !v)}><HelpCircle size={14} /> Help</button>
+          <button className="btn" title="Lưu / áp dụng mẫu xuất (khung hình, màu, watermark, phụ đề...)" onClick={() => setPresetOpen(true)}>
+            <LayoutTemplate size={14} /> Mẫu xuất
+          </button>
+          <button className="btn" title="Áp một mẫu xuất cho nhiều video cùng lúc" onClick={() => setBatchOpen(true)}>
+            <Files size={14} /> Xuất hàng loạt
+          </button>
           <button className="btn btn-export" onClick={handleExportVideo}><Upload size={14} /> Xuất video</button>
         </div>
       </div>
@@ -1154,7 +1237,7 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
 
       {helpOpen && (
         <div className="card" style={{ padding: '8px 12px', fontSize: 12 }}>
-          <strong>Phím tắt & Thao tác:</strong> <b>Space</b> Play/Pause • <b>Shift+A</b> chọn toàn bộ Layer phụ đề • <b>Kéo thả</b> trực tiếp khối phụ đề trên timeline, kéo vùng <b>Che Sub</b> hoặc dòng chữ ngay trên Trình phát • Click tiêu đề <b>Layer</b> để mở <b>CHI TIẾT / LAYER</b> • Dùng thanh <b>Zoom</b> để phóng to timeline.
+          <strong>Phím tắt & Thao tác:</strong> <b>Space</b> Play/Pause • <b>Ctrl+Z</b> Hoàn tác • <b>Ctrl+Y</b> Làm lại • <b>Shift+A</b> chọn toàn bộ Layer phụ đề • <b>Kéo thả</b> trực tiếp khối phụ đề trên timeline, kéo vùng <b>Che Sub</b> hoặc dòng chữ ngay trên Trình phát • Click tiêu đề <b>Layer</b> để mở <b>CHI TIẾT / LAYER</b> • Dùng thanh <b>Zoom</b> để phóng to timeline.
         </div>
       )}
 
@@ -1624,7 +1707,15 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
                   onLoadedMetadata={(e) => {
                     const dur = Math.max(5, Math.ceil(e.currentTarget.duration));
                     setDuration(dur);
-                    setVideoClips([{ id: 'vclip_1', startSec: 0, endSec: dur }]);
+                    const keepClips =
+                      clipsFileRef.current === selectedFile &&
+                      videoClips.length > 0 &&
+                      videoClips.every((c) => c.startSec >= 0 && c.endSec <= dur + 0.5);
+                    if (!keepClips) {
+                      history.absorb();
+                      setVideoClips([{ id: 'vclip_1', startSec: 0, endSec: dur }]);
+                      clipsFileRef.current = selectedFile;
+                    }
                     setSelectedVideoClipId(null);
                     // Skip black 00:00 fade-in frame automatically so preview is immediately visible!
                     if (e.currentTarget.currentTime === 0 && dur > 2) {
@@ -2226,6 +2317,14 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
                                 };
                               }}
                             />
+                            {c.speaker && (
+                              <span
+                                style={{ flexShrink: 0, fontSize: 9, fontWeight: 700, padding: '0 4px', marginRight: 4, borderRadius: 4, background: 'rgba(0,0,0,0.35)', pointerEvents: 'none' }}
+                                title={`Người nói ${c.speaker}`}
+                              >
+                                {c.speaker}
+                              </span>
+                            )}
                             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', pointerEvents: 'none' }}>{c.text}</span>
                             <span
                               className="cue-handle-r"
@@ -2409,7 +2508,15 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
               <div>
                 <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
                   <span className="muted" style={{ fontSize: 12 }}>
-                    {ej.status === 'running' ? `Tốc độ render: ${ej.speed || 'đang đo...'}` : ej.status === 'done' ? 'Hoàn thành 100%' : 'Có lỗi xảy ra'}
+                    {ej.status === 'running'
+                      ? `Tốc độ render: ${ej.speed || 'đang đo...'}`
+                      : ej.status === 'done'
+                        ? 'Hoàn thành 100%'
+                        : (ej.status as string) === 'queued'
+                          ? 'Đang chờ trong hàng đợi render...'
+                          : (ej.status as string) === 'cancelled'
+                            ? 'Đã huỷ'
+                            : 'Có lỗi xảy ra'}
                   </span>
                   <strong style={{ fontSize: 18 }}>{ej.status === 'done' ? 100 : ej.progress}%</strong>
                 </div>
@@ -2444,6 +2551,33 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
           </div>
         );
       })()}
+
+      <PresetManager
+        open={presetOpen}
+        currentValues={presetValues}
+        onClose={() => setPresetOpen(false)}
+        onApply={(p) => {
+          // applyDocState => the change is recorded by useUndoHistory as a single undoable step.
+          applyDocState(p.values);
+          setMsg(`Đã áp dụng mẫu xuất "${p.name}" (Ctrl+Z để hoàn tác).`);
+        }}
+        onMessage={setMsg}
+      />
+
+      <BatchExportModal
+        open={batchOpen}
+        videos={batchVideos}
+        currentValues={presetValues}
+        defaultSelected={selectedFile}
+        onClose={() => {
+          setBatchOpen(false);
+          loadAll();
+        }}
+        onQueued={(m) => {
+          setMsg(m);
+          loadAll();
+        }}
+      />
 
       {/* MODAL 3: WATERMARK STUDIO (Tạo watermark + Xóa watermark — exact Rinachi 1-to-1!) */}
       <WatermarkModal
@@ -2548,6 +2682,12 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
                 <label className="row" style={{ gap: 6, fontSize: 12 }}>
                   <input type="checkbox" checked={dubAutoCheSub} onChange={(e) => setDubAutoCheSub(e.target.checked)} /> Tự động che phụ đề gốc trong video
                 </label>
+                <label className="row" style={{ gap: 6, fontSize: 12 }} title="Tách giọng nói khỏi nhạc nền/hiệu ứng, giọng lồng sẽ nằm trên nhạc nền gốc đầy đủ thay vì âm gốc bị vặn nhỏ.">
+                  <input type="checkbox" checked={dubKeepBg} onChange={(e) => setDubKeepBg(e.target.checked)} /> Giữ nhạc nền gốc (tách giọng)
+                </label>
+                <label className="row" style={{ gap: 6, fontSize: 12 }} title="Nhận diện từng người nói và gán cho mỗi người một giọng đọc riêng.">
+                  <input type="checkbox" checked={dubMultiSpeaker} onChange={(e) => setDubMultiSpeaker(e.target.checked)} /> Nhiều giọng theo người nói
+                </label>
               </div>
             </div>
 
@@ -2560,7 +2700,11 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
             </div>
 
             <div className="row" style={{ justifyContent: 'space-between', marginTop: 14 }}>
-              <span className="muted" style={{ fontSize: 12 }}>Giữ nhạc nền 25% + thêm giọng lồng khớp mốc thời gian & lớp phụ đề tím vào timeline.</span>
+              <span className="muted" style={{ fontSize: 12 }}>
+                {dubKeepBg
+                  ? 'Tách nhạc nền gốc làm layer nhạc nền + giọng lồng khớp mốc thời gian & lớp phụ đề tím vào timeline.'
+                  : 'Giữ nhạc nền 25% + thêm giọng lồng khớp mốc thời gian & lớp phụ đề tím vào timeline.'}
+              </span>
               <div className="row">
                 <button className="btn" onClick={() => setDubOpen(false)}>Hủy</button>
                 <button className="btn btn-lavender" disabled={dubBusy} onClick={handleRunDubbing}>

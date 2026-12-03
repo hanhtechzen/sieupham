@@ -17,6 +17,27 @@ interface SeriesGroup {
   coverPath: string;
 }
 
+/** Sidecar subtitles written by the downloader next to a video: "<video base>.<lang>.srt". */
+function baseOf(p: string) {
+  return p.replace(/\.[^.\\/]+$/, '');
+}
+
+function sidecarSubs(video: DownloadedFile, subtitles: DownloadedFile[]) {
+  const base = baseOf(video.path);
+  return subtitles
+    .filter((s) => s.path.startsWith(`${base}.`) && /\.(srt|vtt)$/i.test(s.path))
+    .map((s) => ({ file: s, lang: baseOf(s.path).slice(base.length + 1) || 'sub' }));
+}
+
+/** SRT -> WebVTT so the <video> element can show downloaded subtitles. */
+function srtToVtt(srt: string) {
+  const body = srt
+    .replace(/^\uFEFF/, '')
+    .replace(/\r/g, '')
+    .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+  return body.startsWith('WEBVTT') ? body : `WEBVTT\n\n${body}`;
+}
+
 interface SfxItem {
   name: string;
   filename: string;
@@ -39,6 +60,35 @@ export function LibraryView({ initialTab = 'video', onTabChange, onSendToEditor 
   const [previewFile, setPreviewFile] = useState<DownloadedFile | null>(null);
   const [previewSubText, setPreviewSubText] = useState<{ name: string; content: string } | null>(null);
   const [downloadDir, setDownloadDir] = useState('');
+  const [previewTracks, setPreviewTracks] = useState<Array<{ lang: string; url: string }>>([]);
+
+  // Attach sidecar subtitles (converted to WebVTT blobs) when previewing a downloaded video.
+  useEffect(() => {
+    if (!previewFile || !/\.(mp4|mkv|webm|mov)$/i.test(previewFile.ext)) {
+      setPreviewTracks([]);
+      return;
+    }
+    let cancelled = false;
+    const urls: string[] = [];
+    (async () => {
+      const tracks: Array<{ lang: string; url: string }> = [];
+      for (const sub of sidecarSubs(previewFile, subtitles)) {
+        try {
+          const txt = await (await fetch(api.mediaUrl(sub.file.path))).text();
+          const url = URL.createObjectURL(new Blob([srtToVtt(txt)], { type: 'text/vtt' }));
+          urls.push(url);
+          tracks.push({ lang: sub.lang, url });
+        } catch {
+          // skip unreadable subtitle
+        }
+      }
+      if (!cancelled) setPreviewTracks(tracks);
+    })();
+    return () => {
+      cancelled = true;
+      urls.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [previewFile, subtitles]);
 
   useEffect(() => {
     setTab(initialTab);
@@ -197,7 +247,10 @@ export function LibraryView({ initialTab = 'video', onTabChange, onSendToEditor 
                   <div key={f.path} className="poster-card">
                     <div className="poster-thumb-wrap">
                       <img className="poster-img" src={api.editorThumbUrl(f.path)} alt={f.name} loading="lazy" />
-                      <span className="poster-ep">{(f.size / 1048576).toFixed(1)} MB</span>
+                      <span className="poster-ep">
+                        {(f.size / 1048576).toFixed(1)} MB
+                        {sidecarSubs(f, subtitles).length > 0 && ` • CC ${sidecarSubs(f, subtitles).map((x) => x.lang).join(', ')}`}
+                      </span>
                       <div className="poster-overlay">
                         <button className="btn btn-purple" style={{ width: '100%', justifyContent: 'center' }} onClick={() => setPreviewFile(f)}>
                           <Play size={14} /> Phát video
@@ -339,7 +392,11 @@ export function LibraryView({ initialTab = 'video', onTabChange, onSendToEditor 
             ) : /\.(mp3|wav|m4a)$/i.test(previewFile.ext) ? (
               <audio controls autoPlay src={api.mediaUrl(previewFile.path)} style={{ width: '100%' }} />
             ) : (
-              <video controls autoPlay src={api.mediaUrl(previewFile.path)} style={{ width: '100%', maxHeight: '68vh', borderRadius: 8, background: '#000' }} />
+              <video controls autoPlay src={api.mediaUrl(previewFile.path)} style={{ width: '100%', maxHeight: '68vh', borderRadius: 8, background: '#000' }}>
+                {previewTracks.map((t, i) => (
+                  <track key={t.url} kind="subtitles" src={t.url} srcLang={t.lang.slice(0, 8)} label={t.lang} default={i === 0} />
+                ))}
+              </video>
             )}
           </div>
         </div>

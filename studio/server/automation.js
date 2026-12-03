@@ -2,14 +2,112 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { loadSettings, DATA_DIR, ensureDir } = require('./config');
-const { listDownloadedFiles, startDownload, waitForDownloadJob } = require('./downloader');
+const { listDownloadedFiles, startDownload, waitForDownloadJob, getJob: getDownloadJob } = require('./downloader');
 const { listExports, startEdit, waitForEditorJob, getExportsDir } = require('./editor');
+const { createJobStore, INTERRUPTED_NOTE } = require('./jobstore');
 const { generateVoiceover, transcribeMedia, translateSrt, saveSrt, createMovieReview } = require('./voiceover');
 const { generateText, freeGoogleTranslate } = require('./ai');
 const { getSystemStats, runStorageCleanup } = require('./system');
+const { enqueuePublish, getPublishJob, controlPublishJob } = require('./publishers');
+
+const PUBLISH_PLATFORMS = { youtube: 'YouTube', facebook: 'Facebook', tiktok: 'TikTok' };
+
+/** Plain text usable as a video description: drops SRT indices / timestamps, keeps the words. */
+function textForDescription(raw) {
+  return String(raw || '')
+    .split(/\r?\n/)
+    .filter((l) => l.trim() && !/^\d+$/.test(l.trim()) && !l.includes('-->'))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 4800);
+}
+
+/**
+ * Publish node with a platform: enqueue an upload in the publish queue and wait for it, so the
+ * run log shows the result URL. Resumes / retries the same publish job after a restart or retry.
+ */
+async function runPlatformPublish({ run, node, cfg, ctx, log, persistRuns: persist }) {
+  const platform = String(cfg.platform);
+  const label = PUBLISH_PLATFORMS[platform];
+  const videoFile = ctx.videoPath;
+  if (!videoFile || !fs.existsSync(videoFile)) throw new Error(`Node "${node.title}": không có video để đăng lên ${label}.`);
+
+  let job = run.pendingJobs[node.id] ? getPublishJob(run.pendingJobs[node.id]) : null;
+  if (job && (job.status === 'error' || job.status === 'cancelled')) {
+    job = controlPublishJob(job.id, 'retry');
+    log(`  ↻ Thử lại tác vụ đăng ${job.id}.`);
+  } else if (job) {
+    log(`  ⏳ Tiếp tục theo dõi tác vụ đăng ${job.id}.`);
+  }
+  if (!job) {
+    let publishAt = '';
+    const after = Number(cfg.publishAfterMinutes || 0);
+    if (after > 0) {
+      publishAt = new Date(Date.now() + after * 60 * 1000).toISOString();
+    } else if (cfg.publishAt) {
+      const ts = Date.parse(String(cfg.publishAt));
+      if (Number.isFinite(ts) && ts > Date.now() + 60 * 1000) publishAt = new Date(ts).toISOString();
+      else log('  ⚠ Thời gian hẹn đăng đã qua — đăng ngay.');
+    }
+    job = enqueuePublish({
+      platform,
+      accountId: String(cfg.accountId || ''),
+      filePath: videoFile,
+      title: String(cfg.title || '{{filename}}'),
+      description: String(cfg.description || '') || textForDescription(ctx.text || ctx.srtContent),
+      tags: String(cfg.tags || ''),
+      privacy: String(cfg.privacy || 'private'),
+      categoryId: String(cfg.categoryId || '22'),
+      madeForKids: Boolean(cfg.madeForKids),
+      thumbnailPath: String(cfg.thumbnailPath || ''),
+      publishAt,
+      vars: { workflow: run.name },
+      source: { kind: 'workflow', runId: run.id, nodeId: node.id },
+    });
+    run.pendingJobs[node.id] = job.id;
+    persist();
+    log(`  ⏳ Đã xếp hàng đăng ${label} (tác vụ ${job.id}): "${job.title}"`);
+  }
+
+  if (job.holdUntil && Date.parse(job.holdUntil) > Date.now() && job.status === 'queued') {
+    log(`  ✓ ${label}: đã hẹn đăng lúc ${new Date(job.holdUntil).toLocaleString('vi-VN')} (hàng đợi Đăng sẽ tự chạy).`);
+    run.published = [...(run.published || []), { platform, jobId: job.id, url: '', scheduledFor: job.holdUntil }];
+    return;
+  }
+
+  const deadline = Date.now() + STEP_TIMEOUT_MS;
+  let milestone = 0;
+  for (;;) {
+    job = getPublishJob(job.id);
+    if (!job) throw new Error('Tác vụ đăng đã bị xóa khỏi hàng đợi.');
+    if (job.status === 'done') break;
+    if (job.status === 'error') throw new Error(`Đăng ${label} thất bại: ${job.error}`);
+    if (job.status === 'cancelled') throw new Error(`Tác vụ đăng ${label} đã bị hủy.`);
+    if (run.cancelled) {
+      controlPublishJob(job.id, 'cancel');
+      throw new Error(`Đã hủy luồng — dừng đăng ${label}.`);
+    }
+    if (Date.now() > deadline) throw new Error(`Hết thời gian chờ đăng ${label}.`);
+    const step = Math.floor((job.progress || 0) / 25) * 25;
+    if (step > milestone && step < 100) {
+      milestone = step;
+      log(`  … ${label}: đã tải lên ${step}%`);
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  const res = job.result || {};
+  run.published = [...(run.published || []), { platform, jobId: job.id, url: res.url || '', id: res.id || '' }];
+  if (res.url) log(`  ✓ Đã đăng ${label}: ${res.url}`);
+  else log(`  ✓ Đã gửi lên ${label} (ID ${res.id || job.id})${res.note === 'SEND_TO_USER_INBOX' ? ' — video nằm trong hộp thư nháp TikTok, mở app để hoàn tất.' : ''}`);
+}
 
 const WORKFLOWS_FILE = path.join(DATA_DIR, 'workflows.json');
 const workflowRuns = new Map();
+const runStore = createJobStore('workflow-runs', { maxItems: 60 });
+const persistRuns = () => runStore.save(() => workflowRuns.values());
+// Long downloads / renders inside a workflow may legitimately take hours.
+const STEP_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 
 function readSavedWorkflows() {
   ensureDir(DATA_DIR);
@@ -98,13 +196,18 @@ function validateWorkflow(nodes, edges) {
   return { valid: errors.length === 0, errors, order: topologicalSort(nodes || [], edges || []).map((n) => n.id) };
 }
 
-function startWorkflowRun({ nodes = [], edges = [], name = 'Workflow' }) {
+function startWorkflowRun({ nodes = [], edges = [], name = 'Workflow', trigger = 'manual', workflowId = '' }) {
   const runId = `run_${crypto.randomBytes(4).toString('hex')}`;
   const ordered = topologicalSort(nodes, edges);
 
   const run = {
     id: runId,
     name,
+    workflowId,
+    trigger,
+    nodes,
+    edges,
+    pendingJobs: {},
     status: 'running',
     paused: false,
     cancelled: false,
@@ -124,16 +227,35 @@ function startWorkflowRun({ nodes = [], edges = [], name = 'Workflow' }) {
     finishedAt: null,
   };
   workflowRuns.set(runId, run);
+  persistRuns();
+  executeRun(run);
+  return run;
+}
+
+/**
+ * Runs (or resumes) a workflow. Nodes already in run.completedNodes are skipped, and
+ * download / render jobs started by an interrupted node are awaited instead of re-started.
+ */
+function executeRun(run) {
+  const ordered = topologicalSort(run.nodes || [], run.edges || []);
+  const name = run.name;
+  const runId = run.id;
+  run.status = 'running';
+  run.finishedAt = null;
+  run.failedNodeId = null;
+  run.pendingJobs = run.pendingJobs || {};
 
   (async () => {
     const ctx = run.context;
     const log = (line) => {
       run.logs.push(line);
       if (run.logs.length > 200) run.logs.shift();
+      persistRuns();
     };
 
     try {
       for (const node of ordered) {
+        if (run.completedNodes.includes(node.id)) continue;
         while (run.paused && !run.cancelled) {
           await new Promise((r) => setTimeout(r, 300));
         }
@@ -174,9 +296,14 @@ function startWorkflowRun({ nodes = [], edges = [], name = 'Workflow' }) {
         } else if (node.type === 'download') {
           const url = String(cfg.url || '').trim();
           if (!url) throw new Error(`Node "${node.title}": chưa nhập URL cần tải.`);
-          const dlJob = startDownload({ url, mode: cfg.mode || 'video', quality: cfg.quality || 'best' });
+          const prevId = run.pendingJobs[node.id];
+          const dlJob = prevId && getDownloadJob(prevId)
+            ? { id: prevId }
+            : startDownload({ url, mode: cfg.mode || 'video', quality: cfg.quality || 'best', writeSubs: Boolean(cfg.writeSubs) });
+          run.pendingJobs[node.id] = dlJob.id;
+          persistRuns();
           log(`  ⏳ Đang tải từ ${url} (Job ${dlJob.id})...`);
-          const done = await waitForDownloadJob(dlJob.id);
+          const done = await waitForDownloadJob(dlJob.id, STEP_TIMEOUT_MS);
           if (done.outputPath) ctx.videoPath = done.outputPath;
           else {
             const latest = listDownloadedFiles()[0];
@@ -254,7 +381,8 @@ function startWorkflowRun({ nodes = [], edges = [], name = 'Workflow' }) {
           const quality = String(cfg.quality || '1080p');
           const isShorts = quality.includes('9:16') || quality === 'shorts_9_16';
           const resolution = isShorts ? '1080x1920' : quality.includes('720') ? '1280x720' : '1920x1080';
-          const editJob = startEdit({
+          const prevRender = run.pendingJobs[node.id];
+          const editJob = prevRender ? prevRender : startEdit({
             action: 'studio_export',
             inputPath: target,
             resolution,
@@ -267,14 +395,27 @@ function startWorkflowRun({ nodes = [], edges = [], name = 'Workflow' }) {
             voiceoverPath: cfg.useExternalAudio && ctx.audioPath ? ctx.audioPath : undefined,
             replaceOriginalAudio: Boolean(cfg.useExternalAudio && ctx.audioPath),
           });
+          run.pendingJobs[node.id] = { id: editJob.id, outputName: editJob.outputName };
+          persistRuns();
           log(`  ⏳ FFmpeg đang render ${editJob.outputName}...`);
-          const finished = await waitForEditorJob(editJob.id);
+          let finished;
+          try {
+            finished = await waitForEditorJob(editJob.id, STEP_TIMEOUT_MS);
+          } catch (e) {
+            delete run.pendingJobs[node.id];
+            throw e;
+          }
           ctx.videoPath = finished.outputPath;
           run.outputs.push(finished.outputPath);
           log(`  ✓ Render xong → ${finished.outputName}`);
         } else if (node.type === 'publish' || node.type === 'save_output') {
           const outFile = ctx.videoPath || ctx.audioPath || ctx.srtPath;
-          if (cfg.webhookUrl && String(cfg.webhookUrl).startsWith('http')) {
+          const platform = String(cfg.platform || '').trim();
+          if (PUBLISH_PLATFORMS[platform]) {
+            await runPlatformPublish({ run, node, cfg, ctx, log, persistRuns });
+          } else if (platform === 'webhook' && !String(cfg.webhookUrl || '').startsWith('http')) {
+            throw new Error(`Node "${node.title}": chưa nhập Webhook URL hợp lệ.`);
+          } else if (platform !== 'local' && cfg.webhookUrl && String(cfg.webhookUrl).startsWith('http')) {
             await fetch(String(cfg.webhookUrl), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -306,7 +447,9 @@ function startWorkflowRun({ nodes = [], edges = [], name = 'Workflow' }) {
           log(`  ✓ Đã chạy bước tuỳ chỉnh: ${node.title}`);
         }
 
+        delete run.pendingJobs[node.id];
         run.completedNodes.push(node.id);
+        persistRuns();
       }
 
       if (!run.cancelled) {
@@ -319,10 +462,24 @@ function startWorkflowRun({ nodes = [], edges = [], name = 'Workflow' }) {
     } finally {
       run.currentNodeId = null;
       run.finishedAt = new Date().toISOString();
+      persistRuns();
     }
   })();
+}
 
-  return run;
+function restoreWorkflowRuns() {
+  for (const rec of runStore.load()) {
+    if (!rec || !rec.id || workflowRuns.has(rec.id)) continue;
+    const run = { ...rec, logs: Array.isArray(rec.logs) ? rec.logs : [], pendingJobs: rec.pendingJobs || {} };
+    workflowRuns.set(run.id, run);
+    if (run.status === 'running' && Array.isArray(run.nodes)) {
+      run.logs.push(INTERRUPTED_NOTE + ' Chạy tiếp từ bước chưa hoàn tất.');
+      setImmediate(() => executeRun(run));
+    } else if (run.status === 'running') {
+      run.status = 'error';
+      run.logs.push('✗ Bị gián đoạn khi tắt app (bản ghi cũ không có sơ đồ để chạy tiếp).');
+    }
+  }
 }
 
 function getWorkflowRun(id) {
@@ -341,6 +498,18 @@ function controlWorkflowRun(id, action) {
   if (action === 'pause') run.paused = true;
   if (action === 'resume') run.paused = false;
   if (action === 'cancel') run.cancelled = true;
+  if (action === 'retry' && (run.status === 'error' || run.status === 'cancelled') && Array.isArray(run.nodes)) {
+    // Continue from the failed step: completed steps (and their outputs in context) are kept.
+    run.cancelled = false;
+    run.paused = false;
+    run.logs.push('[Thử lại] Chạy tiếp từ bước bị lỗi.');
+    executeRun(run);
+  }
+  if (action === 'remove') {
+    if (run.status === 'running') run.cancelled = true;
+    workflowRuns.delete(id);
+  }
+  persistRuns();
   return run;
 }
 
@@ -430,11 +599,14 @@ function runQuickPipeline({ inputPath, makeShorts = true, extractAudio = false }
   return { jobs };
 }
 
+restoreWorkflowRuns();
+
 module.exports = {
   readSavedWorkflows,
   saveWorkflow,
   deleteWorkflow,
   validateWorkflow,
+  topologicalSort,
   startWorkflowRun,
   getWorkflowRun,
   listWorkflowRuns,

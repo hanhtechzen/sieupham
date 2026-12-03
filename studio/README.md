@@ -11,6 +11,16 @@ Clean-room all-in-one Creator Studio (Node + React + Electron + FFmpeg + yt-dlp 
 - **Auto (DAG Workflow Engine) & AI MCP**: Nối dây trực quan giữa các node, lưu/tải quy trình, chạy thật theo thứ tự tô-pô DAG (Download → STT → Dịch → TTS → FFmpeg → Xuất bản/Webhook) + trợ lý AI MCP toàn cục (`/stats`, `/list`, `/clean`, `/tts`, `/translate`, `/download`).
 - **Hệ thống**: Theo dõi CPU delta, NVIDIA GPU + VRAM thật (`nvidia-smi`), RAM, dọn cache/tệp rác, 3 theme (Dark / Midnight / Light).
 
+### Mới trong bản này
+- **Hàng đợi bền vững**: tải video, render, TTS, STT, manga, Dịch truyện, Shorts, Đăng bài và lượt chạy Auto được lưu ở `data/queues/` — tắt app rồi mở lại sẽ tự chạy tiếp (tải tiếp file dở, Auto chạy tiếp từ bước chưa xong), lỗi tải tự thử lại có back-off. Tab **Tác vụ** gom mọi hàng đợi: huỷ / thử lại / tạm dừng / xoá.
+- **Edit Video**: Undo/Redo thật (Ctrl+Z / Ctrl+Y, 150 bước), mẫu xuất (preset), xuất hàng loạt, cắt đầu/cuối chính xác (`-ss` + `-t`), chữ chèn an toàn với mọi ký tự.
+- **Lồng tiếng**: tách giọng/nhạc nền (Demucs hoặc FFmpeg gần đúng), nhiều giọng theo người nói, phụ đề karaoke/từng chữ (ASS).
+- **Bảng thuật ngữ dùng chung** cho mọi bộ dịch (AI theo lô 40 dòng, Google, M2M100).
+- **Tải video**: kèm phụ đề, chống tải trùng (download archive), cập nhật yt-dlp. **Manga**: báo chương mới, tự tải, xuất CBZ/PDF. **Dịch truyện**: dịch cả chapter chạy nền, tách ảnh webtoon dài.
+- **Shorts & Tiêu đề**: tự tìm đoạn hay trong video dài → xuất 9:16 có phụ đề; gợi ý tiêu đề/mô tả/hashtag và tạo thumbnail.
+- **Auto**: lịch chạy (theo phút / hằng ngày / theo thứ) và thư mục theo dõi; đăng YouTube (OAuth), Facebook Page, TikTok (cần app developer được duyệt).
+- **Bảo mật & chi phí**: API key mã hoá AES-256-GCM (khoá chính bảo vệ bằng Windows DPAPI), UI chỉ thấy dạng `••••abcd`; bảng Chi phí AI theo ngày/nhà cung cấp kèm ngưỡng ngân sách.
+
 ## Chạy nhanh (Web + API)
 ```powershell
 cd c:\HanhN\newapp\studio

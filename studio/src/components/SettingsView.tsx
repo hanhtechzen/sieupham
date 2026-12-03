@@ -1,16 +1,68 @@
 import { useEffect, useState } from 'react';
-import { Save, FolderOpen, Trash2, Cpu, RefreshCw, Volume2, Subtitles, Sparkles, Sliders, Bot, CheckCircle2, X, Zap } from 'lucide-react';
+import { Save, FolderOpen, Trash2, Cpu, RefreshCw, Volume2, Subtitles, Sparkles, Sliders, Bot, CheckCircle2, X, Zap, Wallet, ShieldCheck, Undo2 } from 'lucide-react';
 import { api, AiProviderInfo, HealthResponse, StorageSummary, StudioSettings } from '../api';
+import { SettingsWithSecrets, providerSecretPath } from '../api/settingsExtra';
+import { AiCostPanel } from './AiCostPanel';
 
-type SettingsSection = 'ai' | 'voice' | 'dub' | 'sub' | 'system' | 'storage';
+type SettingsSection = 'ai' | 'cost' | 'voice' | 'dub' | 'sub' | 'system' | 'storage';
+
+// Legacy flat key mirrored with aiKeys.<provider> (cleared together).
+const LEGACY_SECRET: Record<string, string> = { openai: 'openaiApiKey', gemini: 'geminiApiKey', elevenlabs: 'elevenLabsApiKey' };
 
 function fmtMb(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+/**
+ * API key field: never shows a stored key (the server only sends '••••abcd' hints). Typing
+ * replaces the key; "Xoá" marks it for deletion on the next save.
+ */
+function SecretKeyInput({
+  value,
+  hint,
+  cleared,
+  placeholder,
+  onChange,
+  onClear,
+  onUndoClear,
+}: {
+  value: string;
+  hint?: string;
+  cleared: boolean;
+  placeholder: string;
+  onChange: (v: string) => void;
+  onClear: () => void;
+  onUndoClear: () => void;
+}) {
+  const stored = Boolean(hint) && !cleared;
+  return (
+    <div className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
+      <input
+        className="input grow"
+        type="password"
+        autoComplete="off"
+        placeholder={cleared ? 'Sẽ xoá khi bấm Lưu cài đặt' : stored ? `Đã lưu (${hint}) — dán key mới để thay` : placeholder}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      />
+      {stored && !value && (
+        <button className="btn danger" title="Xoá khoá đã lưu" onClick={onClear}>
+          <Trash2 size={13} /> Xoá
+        </button>
+      )}
+      {cleared && (
+        <button className="btn" title="Giữ lại khoá đã lưu" onClick={onUndoClear}>
+          <Undo2 size={13} /> Giữ lại
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function SettingsView({ onSaved }: { onSaved: () => void }) {
   const [section, setSection] = useState<SettingsSection>('ai');
-  const [form, setForm] = useState<StudioSettings | null>(null);
+  const [form, setForm] = useState<SettingsWithSecrets | null>(null);
+  const [clearSecrets, setClearSecrets] = useState<string[]>([]);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [providers, setProviders] = useState<AiProviderInfo[]>([]);
   const [storage, setStorage] = useState<StorageSummary | null>(null);
@@ -54,14 +106,41 @@ export function SettingsView({ onSaved }: { onSaved: () => void }) {
       if (provId === 'elevenlabs') patch.elevenLabsApiKey = val;
       return { ...prev, ...patch };
     });
+    // Typing a new key cancels a pending deletion of the old one.
+    if (val) setClearSecrets((prev) => prev.filter((p) => p !== providerSecretPath(provId) && p !== LEGACY_SECRET[provId]));
+  };
+
+  const secretHint = (provId: string) => form.secretHints?.[providerSecretPath(provId)] || (LEGACY_SECRET[provId] ? form.secretHints?.[LEGACY_SECRET[provId]] : undefined);
+  const isCleared = (provId: string) => clearSecrets.includes(providerSecretPath(provId));
+  const clearKey = (provId: string) => {
+    updateKey(provId, '');
+    setClearSecrets((prev) => Array.from(new Set([...prev, providerSecretPath(provId), ...(LEGACY_SECRET[provId] ? [LEGACY_SECRET[provId]] : [])])));
+  };
+  const undoClearKey = (provId: string) =>
+    setClearSecrets((prev) => prev.filter((p) => p !== providerSecretPath(provId) && p !== LEGACY_SECRET[provId]));
+  const keyInputProps = (provId: string, placeholder: string) => ({
+    value: form.aiKeys?.[provId] || '',
+    hint: secretHint(provId),
+    cleared: isCleared(provId),
+    placeholder,
+    onChange: (v: string) => updateKey(provId, v),
+    onClear: () => clearKey(provId),
+    onUndoClear: () => undoClearKey(provId),
+  });
+
+  /** Form payload: masked/empty secrets are ignored server-side; `clearSecrets` deletes keys explicitly. */
+  const buildPayload = (extra: Partial<StudioSettings> = {}): SettingsWithSecrets => {
+    const { secretHints: _h, secretStorage: _s, ...rest } = form;
+    return { ...rest, ...extra, clearSecrets };
   };
 
   const handleSave = async () => {
     setSaving(true);
     setMessage(null);
     try {
-      const saved = await api.saveSettings(form);
+      const saved = await api.saveSettings(buildPayload());
       setForm(saved);
+      setClearSecrets([]);
       setMessage('Đã lưu cấu hình thành công.');
       onSaved();
       loadAll();
@@ -76,8 +155,11 @@ export function SettingsView({ onSaved }: { onSaved: () => void }) {
     setTestBusy(true);
     setTestResult(null);
     try {
-      await api.saveSettings({ ...form, activeAiProvider: prov.id });
-      const res = await api.testAiProvider(prov.id, form.activeAiModel || '');
+      // Save first so the server tests with the key just typed (stored keys stay server-side).
+      const saved = await api.saveSettings(buildPayload({ activeAiProvider: prov.id }));
+      setForm(saved);
+      setClearSecrets([]);
+      const res = await api.testAiProvider(prov.id, saved.activeAiModel || '');
       setTestResult(`✓ Kết nối thành công (${res.latencyMs}ms): "${res.reply || 'OK'}" — đã đặt làm nguồn mặc định!`);
       update('activeAiProvider', prov.id);
       onSaved();
@@ -99,6 +181,7 @@ export function SettingsView({ onSaved }: { onSaved: () => void }) {
 
   const SECTIONS: Array<{ id: SettingsSection; label: string; desc: string; icon: typeof Cpu }> = [
     { id: 'ai', label: 'Cấu hình AI', desc: `${providers.length} nhà cung cấp`, icon: Cpu },
+    { id: 'cost', label: 'Chi phí AI', desc: 'Token, lượt gọi & ngân sách', icon: Wallet },
     { id: 'voice', label: 'Giọng đọc', desc: 'Cục bộ & Trực tuyến', icon: Volume2 },
     { id: 'dub', label: 'Lồng tiếng & Review', desc: 'Phong cách dịch AI', icon: Sparkles },
     { id: 'sub', label: 'Phụ đề & STT', desc: 'Whisper & M2M100', icon: Subtitles },
@@ -176,10 +259,23 @@ export function SettingsView({ onSaved }: { onSaved: () => void }) {
 
               <div className="field" style={{ borderTop: '1px solid var(--border)', paddingTop: 10 }}>
                 <label>ElevenLabs API Key (dùng riêng cho TTS & Instant Voice Clone)</label>
-                <input className="input" type="password" placeholder="xi-..." value={form.aiKeys?.elevenlabs || ''} onChange={(e) => updateKey('elevenlabs', e.target.value)} />
+                <SecretKeyInput {...keyInputProps('elevenlabs', 'xi-...')} />
               </div>
+
+              {form.secretStorage && (
+                <div className="row" style={{ gap: 6, fontSize: 11.5 }}>
+                  <ShieldCheck size={14} color={form.secretStorage.protected ? '#34d399' : '#fbbf24'} />
+                  <span className="muted">
+                    {form.secretStorage.protected
+                      ? 'Khoá API được mã hoá AES-256 trên máy, khoá chính bảo vệ bằng Windows DPAPI (chỉ tài khoản Windows này giải mã được). Giao diện không bao giờ nhận lại khoá gốc.'
+                      : form.secretStorage.warning || 'Khoá API được mã hoá AES-256 trên máy.'}
+                  </span>
+                </div>
+              )}
             </>
           )}
+
+          {section === 'cost' && <AiCostPanel />}
 
           {section === 'voice' && (
             <>
@@ -340,13 +436,7 @@ export function SettingsView({ onSaved }: { onSaved: () => void }) {
             {!editProv.free && !editProv.local && (
               <div className="field">
                 <label>Khóa API</label>
-                <input
-                  className="input"
-                  type="password"
-                  placeholder="Dán API key vào đây..."
-                  value={form.aiKeys?.[editProv.id] || ''}
-                  onChange={(e) => updateKey(editProv.id, e.target.value)}
-                />
+                <SecretKeyInput {...keyInputProps(editProv.id, 'Dán API key vào đây...')} />
               </div>
             )}
             {!editProv.free && (

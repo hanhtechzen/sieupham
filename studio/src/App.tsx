@@ -14,6 +14,8 @@ import { SubtitlesView } from './components/SubtitlesView';
 import { VoiceCloneView } from './components/VoiceCloneView';
 import { ComicsView } from './components/ComicsView';
 import { AutomationView } from './components/AutomationView';
+import { TasksView } from './components/TasksView';
+import { ShortsView } from './components/ShortsView';
 
 const THEMES: Array<'dark' | 'midnight' | 'light'> = ['dark', 'midnight', 'light'];
 
@@ -190,6 +192,8 @@ export default function App() {
           {active === 'subtitles' && <SubtitlesView />}
           {active === 'voice_clone' && <VoiceCloneView onOpenSettings={() => setActive('settings')} />}
           {active === 'automation' && <AutomationView />}
+          {active === 'tasks' && <TasksView />}
+          {active === 'shorts' && <ShortsView />}
           {active === 'settings' && <SettingsView onSaved={refreshHealth} />}
         </main>
       </div>

@@ -16,8 +16,16 @@ import {
   Link2,
   Bot,
   Send,
+  CalendarClock,
+  KeyRound,
+  Upload,
 } from 'lucide-react';
 import { api, DownloadedFile, VoiceProfile, WorkflowRun } from '../api';
+import { automationExtra, PublishAccount, PublishPlatform } from '../api/automationExtra';
+import { SchedulesPanel } from './SchedulesPanel';
+import { PublishAccountsPanel, PublishHistoryPanel, TikTokNotice, PLATFORM_LABEL } from './PublishAccounts';
+
+type DrawerKind = 'none' | 'history' | 'saved' | 'mcp' | 'schedules' | 'accounts' | 'publishes';
 
 interface FlowNode {
   id: string;
@@ -116,7 +124,7 @@ const PALETTE: Array<{ group: string; items: Array<{ type: string; label: string
   {
     group: 'XUẤT BẢN & ĐIỀU KHIỂN',
     items: [
-      { type: 'publish', label: 'Đóng gói / Webhook API', color: '#374151', sub: 'Lưu / Gửi API' },
+      { type: 'publish', label: 'Xuất bản (YouTube / Facebook / TikTok / Webhook)', color: '#374151', sub: 'Đăng / Lưu / Gửi API' },
       { type: 'end', label: 'Hoàn tất', color: '#1e293b', sub: 'Kết thúc' },
     ],
   },
@@ -142,7 +150,12 @@ export function AutomationView() {
   const [savedWorkflows, setSavedWorkflows] = useState<Array<{ id: string; name: string; nodes: unknown[]; edges: unknown[] }>>([]);
   const [runs, setRuns] = useState<WorkflowRun[]>([]);
   const [activeRun, setActiveRun] = useState<WorkflowRun | null>(null);
-  const [drawer, setDrawer] = useState<'none' | 'history' | 'saved' | 'mcp'>('none');
+  const [drawer, setDrawer] = useState<DrawerKind>('none');
+  const [publishAccounts, setPublishAccounts] = useState<PublishAccount[]>([]);
+  // Saved workflow currently open on the canvas: saving under the same name updates it in place,
+  // so schedules attached to that workflow pick up the edits.
+  const [currentWorkflow, setCurrentWorkflow] = useState<{ id: string; name: string } | null>(null);
+  const toggleDrawer = (d: DrawerKind) => setDrawer(drawer === d ? 'none' : d);
   const [logs, setLogs] = useState<string[]>(['Sẵn sàng. Click chấm tròn xanh (đầu ra) → click chấm xanh dương (đầu vào) để nối dây node.']);
 
   // AI MCP Chat
@@ -166,6 +179,7 @@ export function AutomationView() {
       setVoices(v.voices);
       setSavedWorkflows(wfs.workflows);
       setRuns(r.runs);
+      automationExtra.listPublishAccounts().then((a) => setPublishAccounts(a.accounts)).catch(() => undefined);
       if (f.files[0]) {
         setNodes((prev) =>
           prev.map((n) => (n.type === 'source' && !n.config.filePath ? { ...n, config: { ...n.config, filePath: f.files[0].path } } : n))
@@ -231,6 +245,7 @@ export function AutomationView() {
     );
     pushHistory(seededNodes, tpl.edges);
     setWorkflowName(tpl.label.split('•')[0].trim());
+    setCurrentWorkflow(null);
     setLogs((p) => [...p, `Đã nạp mẫu: ${tpl.label}`]);
   };
 
@@ -296,8 +311,10 @@ export function AutomationView() {
     const name = window.prompt('Tên quy trình cần lưu:', workflowName);
     if (!name || !name.trim()) return;
     setWorkflowName(name.trim());
-    await api.saveWorkflow({ name: name.trim(), nodes, edges });
-    setLogs((p) => [...p, `✓ Đã lưu quy trình "${name.trim()}" xuống ổ đĩa.`]);
+    const sameId = currentWorkflow && currentWorkflow.name === name.trim() ? currentWorkflow.id : undefined;
+    const saved = await api.saveWorkflow({ id: sameId, name: name.trim(), nodes, edges });
+    setCurrentWorkflow({ id: saved.id, name: saved.name });
+    setLogs((p) => [...p, `✓ Đã ${sameId ? 'cập nhật' : 'lưu'} quy trình "${name.trim()}" xuống ổ đĩa.`]);
     loadAux();
   };
 
@@ -373,6 +390,15 @@ export function AutomationView() {
         <button className={`btn ${drawer === 'mcp' ? 'btn-purple' : ''}`} onClick={() => setDrawer(drawer === 'mcp' ? 'none' : 'mcp')}>
           <Bot size={14} /> AI MCP Assistant
         </button>
+        <button className={`btn ${drawer === 'schedules' ? 'btn-purple' : ''}`} onClick={() => { toggleDrawer('schedules'); loadAux(); }}>
+          <CalendarClock size={14} /> Lịch chạy
+        </button>
+        <button className={`btn ${drawer === 'accounts' ? 'btn-purple' : ''}`} onClick={() => toggleDrawer('accounts')}>
+          <KeyRound size={14} /> Tài khoản đăng ({publishAccounts.length})
+        </button>
+        <button className={`btn ${drawer === 'publishes' ? 'btn-purple' : ''}`} onClick={() => toggleDrawer('publishes')}>
+          <Upload size={14} /> Lịch sử đăng
+        </button>
         {connectFrom && (
           <span className="pill" style={{ background: '#7c3aed', color: '#fff' }}>
             <Link2 size={12} /> Đang nối từ {connectFrom} — Click cổng vào của node đích (hoặc click lại để hủy)
@@ -394,6 +420,7 @@ export function AutomationView() {
                     onClick={() => {
                       pushHistory(wf.nodes as FlowNode[], wf.edges as EdgePair[]);
                       setWorkflowName(wf.name);
+                      setCurrentWorkflow({ id: wf.id, name: wf.name });
                       setDrawer('none');
                     }}
                   >
@@ -446,6 +473,27 @@ export function AutomationView() {
             <button className="btn btn-purple" disabled={chatBusy} onClick={handleSendChat}><Send size={13} /> Gửi</button>
           </div>
         </div>
+      )}
+
+      {drawer === 'schedules' && (
+        <SchedulesPanel
+          workflows={savedWorkflows.map((w) => ({ id: w.id, name: w.name }))}
+          onRunStarted={async (runId) => {
+            try {
+              const run = await api.getWorkflowRun(runId);
+              setActiveRun(run);
+              setLogs(run.logs);
+            } catch {
+              // ignore
+            }
+          }}
+        />
+      )}
+
+      {drawer === 'accounts' && <PublishAccountsPanel onChanged={setPublishAccounts} />}
+
+      {drawer === 'publishes' && (
+        <PublishHistoryPanel accounts={publishAccounts} files={[...exportsList, ...files].map((f) => ({ name: f.name, path: f.path }))} />
       )}
 
       {/* 3-Column Node Studio */}
@@ -687,12 +735,115 @@ export function AutomationView() {
             </div>
           )}
 
-          {selectedNode?.type === 'publish' && (
-            <div className="field">
-              <label>Webhook URL xuất bản (để trống = lưu thư mục exports/published)</label>
-              <input className="input" placeholder="https://n8n.../webhook/..." value={String(selectedNode.config.webhookUrl || '')} onChange={(e) => updateConfig('webhookUrl', e.target.value)} />
-            </div>
-          )}
+          {selectedNode?.type === 'publish' && (() => {
+            const cfg = selectedNode.config;
+            const platform = String(cfg.platform || (cfg.webhookUrl ? 'webhook' : 'local'));
+            const isSocial = platform === 'youtube' || platform === 'facebook' || platform === 'tiktok';
+            const accs = publishAccounts.filter((a) => a.platform === platform);
+            return (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div className="field">
+                  <label>Nơi xuất bản</label>
+                  <select className="select" value={platform} onChange={(e) => updateConfig('platform', e.target.value)}>
+                    <option value="local">Lưu vào thư mục exports/published</option>
+                    <option value="webhook">Gửi Webhook (n8n / Make / API riêng)</option>
+                    <option value="youtube">Đăng lên YouTube</option>
+                    <option value="facebook">Đăng lên Facebook Page</option>
+                    <option value="tiktok">Gửi lên TikTok (hộp thư nháp)</option>
+                  </select>
+                </div>
+
+                {platform === 'webhook' && (
+                  <div className="field">
+                    <label>Webhook URL</label>
+                    <input className="input" placeholder="https://n8n.../webhook/..." value={String(cfg.webhookUrl || '')} onChange={(e) => updateConfig('webhookUrl', e.target.value)} />
+                  </div>
+                )}
+
+                {isSocial && (
+                  <>
+                    <div className="field">
+                      <label>Tài khoản {PLATFORM_LABEL[platform as PublishPlatform]}</label>
+                      <select className="select" value={String(cfg.accountId || '')} onChange={(e) => updateConfig('accountId', e.target.value)}>
+                        <option value="">-- Chọn tài khoản --</option>
+                        {accs.map((a) => (
+                          <option key={a.id} value={a.id}>{a.name}{a.status !== 'connected' ? ' (chưa xác nhận)' : ''}</option>
+                        ))}
+                      </select>
+                      {accs.length === 0 && (
+                        <button className="btn" style={{ marginTop: 4 }} onClick={() => setDrawer('accounts')}><KeyRound size={12} /> Thêm tài khoản</button>
+                      )}
+                    </div>
+                    {platform !== 'tiktok' && (
+                      <>
+                        <div className="field">
+                          <label>Tiêu đề ({'{{filename}}'}, {'{{date}}'}, {'{{workflow}}'})</label>
+                          <input className="input" placeholder="{{filename}}" value={String(cfg.title || '')} onChange={(e) => updateConfig('title', e.target.value)} />
+                        </div>
+                        <div className="field">
+                          <label>Mô tả (trống = dùng văn bản/kịch bản từ node trước)</label>
+                          <textarea className="input" rows={3} value={String(cfg.description || '')} onChange={(e) => updateConfig('description', e.target.value)} />
+                        </div>
+                      </>
+                    )}
+                    {platform === 'youtube' && (
+                      <>
+                        <div className="field">
+                          <label>Thẻ (cách nhau bằng dấu phẩy)</label>
+                          <input className="input" placeholder="review phim, shorts" value={String(cfg.tags || '')} onChange={(e) => updateConfig('tags', e.target.value)} />
+                        </div>
+                        <div className="field">
+                          <label>Chế độ hiển thị</label>
+                          <select className="select" value={String(cfg.privacy || 'private')} onChange={(e) => updateConfig('privacy', e.target.value)}>
+                            <option value="private">Riêng tư</option>
+                            <option value="unlisted">Không công khai</option>
+                            <option value="public">Công khai</option>
+                          </select>
+                        </div>
+                        <div className="field">
+                          <label>Danh mục</label>
+                          <select className="select" value={String(cfg.categoryId || '22')} onChange={(e) => updateConfig('categoryId', e.target.value)}>
+                            <option value="22">Mọi người & Blog</option>
+                            <option value="1">Phim & Hoạt hình</option>
+                            <option value="24">Giải trí</option>
+                            <option value="20">Trò chơi</option>
+                            <option value="10">Âm nhạc</option>
+                            <option value="27">Giáo dục</option>
+                            <option value="25">Tin tức & Chính trị</option>
+                          </select>
+                        </div>
+                        <div className="field">
+                          <label>Ảnh thumbnail (đường dẫn JPG/PNG ≤ 2MB, tùy chọn)</label>
+                          <input className="input" value={String(cfg.thumbnailPath || '')} onChange={(e) => updateConfig('thumbnailPath', e.target.value)} />
+                        </div>
+                        <label className="row" style={{ gap: 6, fontSize: 12.5 }}>
+                          <input type="checkbox" checked={Boolean(cfg.madeForKids)} onChange={(e) => updateConfig('madeForKids', e.target.checked)} />
+                          Nội dung dành cho trẻ em
+                        </label>
+                      </>
+                    )}
+                    <div className="field">
+                      <label>Hẹn đăng sau khi chạy (phút, 0 = đăng ngay)</label>
+                      <input className="input" type="number" min={0} value={Number(cfg.publishAfterMinutes || 0)} onChange={(e) => updateConfig('publishAfterMinutes', Number(e.target.value))} />
+                    </div>
+                    <div className="field">
+                      <label>Hoặc hẹn giờ cố định</label>
+                      <input className="input" type="datetime-local" value={String(cfg.publishAt || '')} onChange={(e) => updateConfig('publishAt', e.target.value)} />
+                    </div>
+                    <div className="muted" style={{ fontSize: 11.5 }}>
+                      {platform === 'youtube' && 'YouTube: video hẹn giờ được tải lên ở chế độ Riêng tư và tự công khai đúng giờ.'}
+                      {platform === 'facebook' && 'Facebook: chỉ hẹn được từ 10 phút đến 30 ngày tính từ lúc đăng.'}
+                    </div>
+                    {platform === 'tiktok' && <TikTokNotice />}
+                  </>
+                )}
+
+                {platform === 'local' && (
+                  <div className="muted" style={{ fontSize: 11.5 }}>Tệp đầu ra cuối cùng sẽ được chép vào thư mục exports/published.</div>
+                )}
+              </div>
+            );
+          })()}
         </div>
       </div>
 

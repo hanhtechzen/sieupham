@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { FolderOpen, Play, Plus, Scissors, Trash2, Undo2, Redo2, Languages, Flame } from 'lucide-react';
+import { FolderOpen, Play, Plus, Scissors, Trash2, Undo2, Redo2, Languages, Flame, BookMarked, Sparkles } from 'lucide-react';
 import { api, DownloadedFile } from '../api';
+import { audioApi, KaraokeResult, KaraokeStyle } from '../api/audio';
+import { GlossaryPanel } from './GlossaryPanel';
 
 interface SubCue {
   id: number;
@@ -53,7 +55,8 @@ export function SubtitlesView() {
   const [files, setFiles] = useState<DownloadedFile[]>([]);
   const [mediaPath, setMediaPath] = useState('');
   const [showPicker, setShowPicker] = useState(false);
-  const [rightTab, setRightTab] = useState<'cues' | 'style'>('cues');
+  const [rightTab, setRightTab] = useState<'cues' | 'style' | 'karaoke'>('cues');
+  const [glossaryOpen, setGlossaryOpen] = useState(false);
   const [cues, setCues] = useState<SubCue[]>([
     { id: 1, start: '00:00:00.500', end: '00:00:03.500', text: 'Chào mừng đến với N3ON Studio' },
     { id: 2, start: '00:00:04.000', end: '00:00:07.500', text: 'Biên tập phụ đề trực quan có timeline' },
@@ -80,6 +83,23 @@ export function SubtitlesView() {
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  // Karaoke / word-by-word export
+  const [karStyle, setKarStyle] = useState<KaraokeStyle>('karaoke');
+  const [karSource, setKarSource] = useState<'cues' | 'media'>('cues');
+  const [karFont, setKarFont] = useState('Arial');
+  const [karFontSize, setKarFontSize] = useState(62);
+  const [karPrimary, setKarPrimary] = useState('#ffffff');
+  const [karHighlight, setKarHighlight] = useState('#00e5ff');
+  const [karOutline, setKarOutline] = useState('#000000');
+  const [karMaxWords, setKarMaxWords] = useState(7);
+  const [karMarginV, setKarMarginV] = useState('');
+  const [karAspect, setKarAspect] = useState<'16:9' | '9:16'>('16:9');
+  const [karUpper, setKarUpper] = useState(false);
+  const [karFill, setKarFill] = useState(true);
+  const [karBusy, setKarBusy] = useState(false);
+  const [karResult, setKarResult] = useState<KaraokeResult | null>(null);
+  const [karErr, setKarErr] = useState<string | null>(null);
 
   useEffect(() => {
     api.listFiles().then((r) => setFiles(r.files)).catch(() => {});
@@ -258,6 +278,74 @@ export function SubtitlesView() {
     }
   };
 
+  const switchKaraokeStyle = (next: KaraokeStyle) => {
+    setKarStyle(next);
+    if (next === 'pop') {
+      setKarFont('Arial Black');
+      setKarFontSize(86);
+      setKarMaxWords(3);
+      setKarHighlight('#ffe600');
+      setKarUpper(true);
+    } else {
+      setKarFont('Arial');
+      setKarFontSize(62);
+      setKarMaxWords(7);
+      setKarHighlight('#00e5ff');
+      setKarUpper(false);
+    }
+  };
+
+  const handleExportKaraoke = async () => {
+    if (karSource === 'media' && !mediaPath) {
+      setKarErr('Hãy bấm "Mở media" để chọn video/audio trước.');
+      return;
+    }
+    if (karSource === 'cues' && cues.length === 0) {
+      setKarErr('Chưa có đoạn phụ đề nào.');
+      return;
+    }
+    setKarBusy(true);
+    setKarErr(null);
+    setKarResult(null);
+    try {
+      const marginV = karMarginV.trim() === '' ? undefined : Number(karMarginV);
+      const res = await audioApi.karaoke({
+        ...(karSource === 'media' ? { filePath: mediaPath, language: lang } : { srt: cuesToSrt(cues) }),
+        style: karStyle,
+        fontName: karFont,
+        fontSize: karFontSize,
+        primaryColor: karPrimary,
+        highlightColor: karHighlight,
+        outlineColor: karOutline,
+        maxWordsPerLine: karMaxWords,
+        marginV: marginV !== undefined && Number.isFinite(marginV) ? marginV : undefined,
+        aspect: karAspect,
+        uppercase: karUpper,
+        karaokeMode: karFill ? 'fill' : 'instant',
+      });
+      setKarResult(res);
+      setMsg(`Đã xuất phụ đề ${karStyle === 'pop' ? 'pop' : 'karaoke'}: ${res.name}`);
+    } catch (e) {
+      setKarErr(e instanceof Error ? e.message : 'Lỗi xuất phụ đề karaoke.');
+    } finally {
+      setKarBusy(false);
+    }
+  };
+
+  const handleBurnKaraoke = async () => {
+    if (!karResult || !mediaPath) return;
+    setKarBusy(true);
+    setKarErr(null);
+    try {
+      const job = await api.editorRun({ action: 'burn_sub', inputPath: mediaPath, subtitlePath: karResult.path });
+      setMsg(`Đã đẩy FFmpeg đốt phụ đề karaoke -> ${job.outputName}`);
+    } catch (e) {
+      setKarErr(e instanceof Error ? e.message : 'Lỗi đốt phụ đề karaoke.');
+    } finally {
+      setKarBusy(false);
+    }
+  };
+
   const activeOverlayCue =
     cues.find((c) => currentTime >= tcToSec(c.start) && currentTime <= tcToSec(c.end)) ||
     cues.find((c) => c.id === selectedId);
@@ -311,9 +399,18 @@ export function SubtitlesView() {
             <button className="btn btn-purple" disabled={busy || cues.length === 0} onClick={handleTranslateAll}>
               <Languages size={14} /> Dịch SRT
             </button>
+            <button className={`btn ${glossaryOpen ? 'btn-active-tab' : ''}`} onClick={() => setGlossaryOpen((v) => !v)}>
+              <BookMarked size={14} /> Bảng thuật ngữ
+            </button>
           </div>
         </div>
       </div>
+
+      {glossaryOpen && (
+        <div style={{ maxHeight: 320, overflowY: 'auto', flexShrink: 0 }}>
+          <GlossaryPanel scope="subtitle" compact onClose={() => setGlossaryOpen(false)} />
+        </div>
+      )}
 
       {/* Middle Split */}
       <div className="split-2" style={{ gridTemplateColumns: '1.25fr 1fr', flex: 1, minHeight: 0 }}>
@@ -405,6 +502,9 @@ export function SubtitlesView() {
             <button className={`btn ${rightTab === 'style' ? 'btn-active-tab' : ''}`} onClick={() => setRightTab('style')}>
               Kiểu chữ (ASS)
             </button>
+            <button className={`btn ${rightTab === 'karaoke' ? 'btn-active-tab' : ''}`} onClick={() => setRightTab('karaoke')}>
+              <Sparkles size={13} /> Karaoke
+            </button>
           </div>
 
           {rightTab === 'cues' ? (
@@ -448,6 +548,124 @@ export function SubtitlesView() {
                 }}
               />
             </>
+          ) : rightTab === 'karaoke' ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, flex: 1, overflowY: 'auto', minHeight: 0 }}>
+              <strong style={{ fontSize: 13 }}>Xuất phụ đề karaoke</strong>
+              <div className="segmented-2">
+                <button className={karStyle === 'karaoke' ? 'active' : ''} onClick={() => switchKaraokeStyle('karaoke')}>Karaoke (tô màu theo lời)</button>
+                <button className={karStyle === 'pop' ? 'active' : ''} onClick={() => switchKaraokeStyle('pop')}>Pop từng chữ (TikTok)</button>
+              </div>
+              <div className="field">
+                <label>Nguồn thời gian từng chữ</label>
+                <select className="select" value={karSource} onChange={(e) => setKarSource(e.target.value as 'cues' | 'media')}>
+                  <option value="cues">Phụ đề đang chỉnh ({cues.length} đoạn) — ước lượng thời gian từng chữ</option>
+                  <option value="media">Nhận dạng lại từ media (Whisper, mốc chính xác từng chữ)</option>
+                </select>
+                {karSource === 'media' && (
+                  <span className="muted" style={{ fontSize: 11 }}>Dùng lời gốc của media (chưa dịch). Cần faster-whisper hoặc OpenAI API Key.</span>
+                )}
+              </div>
+              <div className="row">
+                <div className="field grow">
+                  <label>Phông chữ</label>
+                  <input className="input" value={karFont} onChange={(e) => setKarFont(e.target.value)} />
+                </div>
+                <div className="field">
+                  <label>Khung hình</label>
+                  <select className="select" value={karAspect} onChange={(e) => setKarAspect(e.target.value as '16:9' | '9:16')}>
+                    <option value="16:9">Ngang 16:9</option>
+                    <option value="9:16">Dọc 9:16</option>
+                  </select>
+                </div>
+              </div>
+              <div className="field">
+                <label>Cỡ chữ ({karFontSize})</label>
+                <input type="range" min={30} max={160} value={karFontSize} onChange={(e) => setKarFontSize(Number(e.target.value))} />
+              </div>
+              <div className="row">
+                <div className="field grow">
+                  <label>Màu chữ</label>
+                  <input type="color" value={karPrimary} onChange={(e) => setKarPrimary(e.target.value)} />
+                </div>
+                <div className="field grow">
+                  <label>Màu tô sáng</label>
+                  <input type="color" value={karHighlight} onChange={(e) => setKarHighlight(e.target.value)} />
+                </div>
+                <div className="field grow">
+                  <label>Màu viền</label>
+                  <input type="color" value={karOutline} onChange={(e) => setKarOutline(e.target.value)} />
+                </div>
+              </div>
+              <div className="row">
+                <div className="field grow">
+                  <label>Số chữ tối đa mỗi dòng ({karMaxWords})</label>
+                  <input type="range" min={1} max={12} value={karMaxWords} onChange={(e) => setKarMaxWords(Number(e.target.value))} />
+                </div>
+                <div className="field">
+                  <label>Lề dưới</label>
+                  <input
+                    className="input"
+                    style={{ width: 96 }}
+                    inputMode="numeric"
+                    placeholder="tự động"
+                    value={karMarginV}
+                    onChange={(e) => setKarMarginV(e.target.value.replace(/\D/g, ''))}
+                  />
+                </div>
+              </div>
+              <div className="row" style={{ gap: 14 }}>
+                <label className="row" style={{ gap: 5, fontSize: 12 }}>
+                  <input type="checkbox" checked={karUpper} onChange={(e) => setKarUpper(e.target.checked)} /> Viết hoa
+                </label>
+                {karStyle === 'karaoke' && (
+                  <label className="row" style={{ gap: 5, fontSize: 12 }}>
+                    <input type="checkbox" checked={karFill} onChange={(e) => setKarFill(e.target.checked)} /> Tô màu chạy mượt theo chữ
+                  </label>
+                )}
+              </div>
+              <div
+                style={{
+                  background: '#0b0e14',
+                  borderRadius: 8,
+                  padding: '14px 10px',
+                  textAlign: 'center',
+                  fontFamily: karFont,
+                  fontWeight: 800,
+                  fontSize: Math.max(14, Math.round(karFontSize / 3.2)),
+                  color: karPrimary,
+                  textShadow: `0 0 3px ${karOutline}, 2px 2px 0 ${karOutline}, -2px -2px 0 ${karOutline}`,
+                }}
+              >
+                {(karStyle === 'pop' ? ['Xin', 'chào', 'bạn'] : ['Xin', 'chào', 'các', 'bạn', 'nhé']).map((w, i) => (
+                  <span key={w} style={{ color: (karStyle === 'pop' ? i === 1 : i <= 1) ? karHighlight : karPrimary, marginRight: '0.3em' }}>
+                    {karUpper ? w.toUpperCase() : w}
+                  </span>
+                ))}
+              </div>
+              <button className="btn btn-purple" disabled={karBusy} onClick={handleExportKaraoke}>
+                <Sparkles size={14} /> {karBusy ? 'Đang tạo...' : 'Xuất phụ đề karaoke (.ass)'}
+              </button>
+              {karErr && <div className="err-text">{karErr}</div>}
+              {karResult && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div className="ok-text" style={{ margin: 0 }}>
+                    {karResult.lineCount} dòng • {karResult.wordCount} chữ •{' '}
+                    {karResult.timing === 'whisper' ? `mốc từng chữ từ ${karResult.provider || 'Whisper'}` : 'thời gian từng chữ được ước lượng'}
+                  </div>
+                  <input
+                    className="input"
+                    readOnly
+                    value={karResult.path}
+                    onFocus={(e) => e.currentTarget.select()}
+                    style={{ fontFamily: 'Consolas, monospace', fontSize: 11.5 }}
+                  />
+                  {karResult.note && <div className="muted" style={{ fontSize: 11 }}>{karResult.note}</div>}
+                  <button className="btn" disabled={karBusy || !mediaPath} onClick={handleBurnKaraoke} title={mediaPath ? '' : 'Cần mở media trước'}>
+                    <Flame size={14} /> Đốt phụ đề karaoke vào video (FFmpeg)
+                  </button>
+                </div>
+              )}
+            </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12, flex: 1 }}>
               <div className="field">

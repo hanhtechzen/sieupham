@@ -4,7 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
-const { loadSettings, saveSettings, DATA_DIR, ensureDir } = require('./config');
+const { loadSettings, saveSettings, publicSettings, mergeIncomingSettings, DATA_DIR, ensureDir } = require('./config');
 const { getSystemStats, getStorageSummary, runStorageCleanup } = require('./system');
 const { listProviders, generateText, freeGoogleTranslate } = require('./ai');
 const { execFile } = require('child_process');
@@ -129,7 +129,9 @@ app.get('/api/image-proxy', async (req, res) => {
       : rawUrl.includes('mangadex')
         ? 'https://mangadex.org/'
         : undefined;
-    const headers = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0' };
+    // MangaDex rejects spoofed browser user-agents (302 -> 403) but serves honest client UAs.
+    const ua = rawUrl.includes('mangadex') ? 'N3ONStudio/2.0' : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0';
+    const headers = { 'User-Agent': ua };
     if (referer) headers.Referer = referer;
     const upstream = await fetch(rawUrl, { headers });
     if (!upstream.ok) return res.status(upstream.status).end();
@@ -278,13 +280,17 @@ app.delete('/api/voices/:id', (req, res) => {
 });
 
 // Settings
+// Secrets are encrypted at rest (server/secure.js) and only ever sent to the UI masked.
 app.get('/api/settings', (_req, res) => {
-  res.json(loadSettings());
+  res.json(publicSettings(loadSettings()));
 });
 
 app.put('/api/settings', (req, res) => {
-  const updated = saveSettings(req.body || {});
-  res.json(updated);
+  try {
+    res.json(publicSettings(saveSettings(mergeIncomingSettings(loadSettings(), req.body || {}))));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
 });
 
 // Content Downloader
@@ -309,9 +315,9 @@ app.post('/api/downloader/episodes', async (req, res) => {
 });
 
 app.post('/api/downloader/start', (req, res) => {
-  const { url, mode, quality, formatId, subfolder, prefix } = req.body || {};
+  const { url, mode, quality, formatId, subfolder, prefix, writeSubs, subLangs, force } = req.body || {};
   if (!url || typeof url !== 'string') return res.status(400).json({ error: 'Thiếu URL cần tải.' });
-  const job = startDownload({ url: url.trim(), mode, quality, formatId, subfolder, prefix });
+  const job = startDownload({ url: url.trim(), mode, quality, formatId, subfolder, prefix, writeSubs, subLangs, force });
   res.status(201).json(job);
 });
 
@@ -724,6 +730,18 @@ app.post('/api/automation/pipeline', (req, res) => {
     res.status(400).json({ error: err.message });
   }
 });
+
+// Feature route modules: every server/routes/*.js exports (app) => void and registers its own endpoints.
+const routesDir = path.join(__dirname, 'routes');
+if (fs.existsSync(routesDir)) {
+  for (const file of fs.readdirSync(routesDir).filter((f) => f.endsWith('.js')).sort()) {
+    try {
+      require(path.join(routesDir, file))(app);
+    } catch (err) {
+      console.error(`[routes] Không nạp được ${file}: ${err.message}`);
+    }
+  }
+}
 
 // Ensure unknown /api/* routes always return JSON (never index.html)
 app.use('/api', (_req, res) => {

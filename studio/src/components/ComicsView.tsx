@@ -1,6 +1,50 @@
 import { useEffect, useRef, useState } from 'react';
-import { Upload, Sparkles, Plus, Download, Trash2, FolderOpen, Layers, Eye } from 'lucide-react';
+import {
+  Upload,
+  Sparkles,
+  Plus,
+  Download,
+  Trash2,
+  FolderOpen,
+  Layers,
+  Eye,
+  BookMarked,
+  Scissors,
+  RotateCcw,
+  XCircle,
+  Save,
+  Images,
+} from 'lucide-react';
 import { api, ComicBubble, LocalMangaSeries } from '../api';
+import { mediaApi, ComicJob } from '../api/media';
+import { GlossaryPanel } from './GlossaryPanel';
+
+const JOB_STATUS_LABEL: Record<ComicJob['status'], string> = {
+  queued: 'Chờ chạy',
+  running: 'Đang dịch',
+  done: 'Xong',
+  error: 'Có lỗi',
+  cancelled: 'Đã huỷ',
+};
+
+interface RenderOpts {
+  useCleaned: boolean;
+  drawBox: boolean;
+  fontSize: number;
+  fontFamily: string;
+  textColor: string;
+  strokeWidth: number;
+}
+
+function loadImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Không tải được ảnh trang.'));
+    img.src = src;
+  });
+}
 
 interface PageEntry {
   name: string;
@@ -8,6 +52,55 @@ interface PageEntry {
   filePath?: string;
   cleanedSrc?: string | null;
   bubbles: ComicBubble[];
+}
+
+/** Draw a page (original or inpainted background) and typeset its bubbles onto a canvas. */
+async function renderPageToCanvas(canvas: HTMLCanvasElement, page: PageEntry, o: RenderOpts, isCurrent: () => boolean = () => true) {
+  const img = await loadImage(o.useCleaned && page.cleanedSrc ? page.cleanedSrc : page.src);
+  if (!isCurrent()) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  canvas.width = img.width;
+  canvas.height = img.height;
+  ctx.drawImage(img, 0, 0);
+
+  page.bubbles.forEach((b) => {
+    const cx = (b.x / 100) * img.width;
+    const cy = (b.y / 100) * img.height;
+    const maxW = Math.max(90, ((b.w || 22) / 100) * img.width);
+    const text = b.translated || b.original;
+
+    ctx.font = `700 ${o.fontSize}px "${o.fontFamily}", sans-serif`;
+    const lines = wrapTextLines(ctx, text, maxW);
+    const lineH = Math.round(o.fontSize * 1.25);
+    const totalH = lines.length * lineH;
+
+    const maxLineW = Math.max(...lines.map((l) => ctx.measureText(l).width), 60);
+    const boxW = maxLineW + 18;
+    const boxH = totalH + 14;
+
+    if (o.drawBox || !page.cleanedSrc) {
+      ctx.fillStyle = 'rgba(255,255,255,0.95)';
+      ctx.beginPath();
+      ctx.roundRect(cx - boxW / 2, cy - boxH / 2, boxW, boxH, 8);
+      ctx.fill();
+    }
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const startY = cy - totalH / 2 + lineH / 2;
+    lines.forEach((line, li) => {
+      const ly = startY + li * lineH;
+      if (o.strokeWidth > 0) {
+        ctx.lineWidth = o.strokeWidth;
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineJoin = 'round';
+        ctx.strokeText(line, cx, ly);
+      }
+      ctx.fillStyle = o.textColor;
+      ctx.fillText(line, cx, ly);
+    });
+  });
 }
 
 function wrapTextLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
@@ -47,6 +140,27 @@ export function ComicsView({ initialFolder = '' }: { initialFolder?: string }) {
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const renderSeq = useRef(0);
+
+  // Folder currently loaded from disk (needed for background jobs / webtoon split)
+  const [loadedDir, setLoadedDir] = useState('');
+  const [glossaryOpen, setGlossaryOpen] = useState(false);
+  const [comicJobs, setComicJobs] = useState<ComicJob[]>([]);
+  const [openedJobId, setOpenedJobId] = useState<string | null>(null);
+  const [splitHeight, setSplitHeight] = useState(0);
+  const [splitting, setSplitting] = useState(false);
+  const [exportingAll, setExportingAll] = useState(false);
+
+  const loadComicJobs = () => mediaApi.listComicJobs().then((r) => setComicJobs(r.jobs)).catch(() => {});
+  const jobsActive = comicJobs.some((j) => j.status === 'running' || j.status === 'queued');
+  useEffect(() => {
+    loadComicJobs();
+  }, []);
+  useEffect(() => {
+    if (!jobsActive) return;
+    const t = setInterval(loadComicJobs, 2000);
+    return () => clearInterval(t);
+  }, [jobsActive]);
 
   const activePage = pages[pageIdx] || null;
 
@@ -80,6 +194,9 @@ export function ComicsView({ initialFolder = '' }: { initialFolder?: string }) {
         }))
       );
       setPageIdx(0);
+      setLoadedDir(res.dirPath);
+      setFolderInput(res.dirPath);
+      setOpenedJobId(null);
       setMsg(`Đã nạp ${res.images.length} trang từ thư mục.`);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Không mở được thư mục.');
@@ -107,65 +224,125 @@ export function ComicsView({ initialFolder = '' }: { initialFolder?: string }) {
     ).then((loaded) => {
       setPages(loaded);
       setPageIdx(0);
+      setLoadedDir('');
+      setOpenedJobId(null);
       setMsg(`Đã nạp ${loaded.length} trang truyện.`);
       setErr(null);
     });
   };
 
+  const renderOpts: RenderOpts = { useCleaned, drawBox, fontSize, fontFamily, textColor, strokeWidth };
+
   // Render active page + typeset bubbles onto Canvas
   useEffect(() => {
     if (!activePage || !canvasRef.current) return;
-    const canvas = canvasRef.current;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      canvas.width = img.width;
-      canvas.height = img.height;
-      ctx.drawImage(img, 0, 0);
-
-      activePage.bubbles.forEach((b) => {
-        const cx = (b.x / 100) * img.width;
-        const cy = (b.y / 100) * img.height;
-        const maxW = Math.max(90, ((b.w || 22) / 100) * img.width);
-        const text = b.translated || b.original;
-
-        ctx.font = `700 ${fontSize}px "${fontFamily}", sans-serif`;
-        const lines = wrapTextLines(ctx, text, maxW);
-        const lineH = Math.round(fontSize * 1.25);
-        const totalH = lines.length * lineH;
-
-        const maxLineW = Math.max(...lines.map((l) => ctx.measureText(l).width), 60);
-        const boxW = maxLineW + 18;
-        const boxH = totalH + 14;
-
-        if (drawBox || !activePage.cleanedSrc) {
-          ctx.fillStyle = 'rgba(255,255,255,0.95)';
-          ctx.beginPath();
-          ctx.roundRect(cx - boxW / 2, cy - boxH / 2, boxW, boxH, 8);
-          ctx.fill();
-        }
-
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        const startY = cy - totalH / 2 + lineH / 2;
-        lines.forEach((line, li) => {
-          const ly = startY + li * lineH;
-          if (strokeWidth > 0) {
-            ctx.lineWidth = strokeWidth;
-            ctx.strokeStyle = '#ffffff';
-            ctx.lineJoin = 'round';
-            ctx.strokeText(line, cx, ly);
-          }
-          ctx.fillStyle = textColor;
-          ctx.fillText(line, cx, ly);
-        });
-      });
-    };
-    img.src = useCleaned && activePage.cleanedSrc ? activePage.cleanedSrc : activePage.src;
+    const seq = ++renderSeq.current;
+    renderPageToCanvas(canvasRef.current, activePage, renderOpts, () => seq === renderSeq.current).catch(() => {});
   }, [activePage, useCleaned, drawBox, fontSize, fontFamily, textColor, strokeWidth]);
+
+  const startBackgroundJob = async () => {
+    if (!loadedDir) return;
+    setErr(null);
+    try {
+      const job = await mediaApi.startComicJob({ dirPath: loadedDir, targetLang, engine, translateProvider: 'auto', font: fontFamily });
+      setComicJobs((prev) => [job, ...prev]);
+      setMsg(`Đã xếp hàng dịch nền ${job.totalPages} trang — có thể chuyển tab, tiến độ được lưu kể cả khi tắt app.`);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Không tạo được tác vụ dịch nền.');
+    }
+  };
+
+  const controlJob = async (id: string, action: 'cancel' | 'retry' | 'remove') => {
+    try {
+      await mediaApi.controlComicJob(id, action);
+      if (action === 'remove' && openedJobId === id) setOpenedJobId(null);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Thao tác thất bại.');
+    }
+    loadComicJobs();
+  };
+
+  /** Load a background job's results (inpainted pages + bubbles) into the editor. */
+  const openJobResult = async (id: string) => {
+    setErr(null);
+    try {
+      const r = await mediaApi.comicJobResult(id);
+      setPages(
+        r.pages.map((p) => ({
+          name: p.name,
+          src: api.mediaUrl(p.path),
+          filePath: p.path,
+          cleanedSrc: p.cleanedPath ? api.mediaUrl(p.cleanedPath) : null,
+          bubbles: p.bubbles || [],
+        }))
+      );
+      setPageIdx(0);
+      setLoadedDir(r.dirPath);
+      setFolderInput(r.dirPath);
+      setOpenedJobId(r.id);
+      if (r.options?.font) setFontFamily(r.options.font);
+      const done = r.pages.filter((p) => p.status === 'done').length;
+      setMsg(`Đã mở kết quả "${r.title}": ${done}/${r.pages.length} trang đã dịch. Chỉnh khung thoại rồi Xuất PNG.`);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Không mở được kết quả.');
+    }
+  };
+
+  const saveBubblesToJob = async () => {
+    if (!openedJobId || !activePage) return;
+    try {
+      await mediaApi.saveComicPageBubbles(openedJobId, activePage.name, activePage.bubbles);
+      setMsg(`Đã lưu chỉnh sửa khung thoại của ${activePage.name} vào kết quả dịch.`);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Không lưu được.');
+    }
+  };
+
+  const handleWebtoonSplit = async () => {
+    if (!loadedDir) return;
+    setSplitting(true);
+    setErr(null);
+    setMsg('Đang phân tích & tách ảnh dài (FFmpeg)...');
+    try {
+      const r = await mediaApi.splitWebtoon(loadedDir, splitHeight);
+      await loadLocalFolder(r.outDir);
+      setMsg(
+        `Đã tách ${r.splitImages}/${r.sourceImages} ảnh dài thành ${r.outputPages} trang` +
+          `${r.forcedCuts ? ` (${r.forcedCuts} vết cắt không tìm được khoảng trắng)` : ''} → ${r.outDir}`
+      );
+    } catch (e) {
+      setMsg(null);
+      setErr(e instanceof Error ? e.message : 'Không tách được ảnh.');
+    } finally {
+      setSplitting(false);
+    }
+  };
+
+  /** Render every page offscreen with the current typesetting and save PNGs to exports/comics/<folder>. */
+  const handleExportAll = async () => {
+    if (pages.length === 0) return;
+    setExportingAll(true);
+    setErr(null);
+    const subfolder = (loadedDir.split(/[\\/]/).filter(Boolean).slice(-2).join('_') || 'chapter').slice(0, 60);
+    let saved = 0;
+    let lastPath = '';
+    try {
+      const canvas = document.createElement('canvas');
+      for (let i = 0; i < pages.length; i++) {
+        setMsg(`Đang xuất trang ${i + 1}/${pages.length}...`);
+        await renderPageToCanvas(canvas, pages[i], renderOpts);
+        const outName = pages[i].name.replace(/\.[^.]+$/, '') + '_vi.png';
+        const res = await api.comicsExport({ imageBase64: canvas.toDataURL('image/png'), filename: outName, subfolder });
+        lastPath = res.path;
+        saved++;
+      }
+      setMsg(`Đã xuất ${saved} trang PNG vào ${lastPath.replace(/[\\/][^\\/]+$/, '')}`);
+    } catch (e) {
+      setErr(`${e instanceof Error ? e.message : 'Lỗi xuất ảnh'} (đã xuất ${saved}/${pages.length} trang).`);
+    } finally {
+      setExportingAll(false);
+    }
+  };
 
   const updateCurrentPage = (updater: (p: PageEntry) => PageEntry) => {
     setPages((prev) => prev.map((p, idx) => (idx === pageIdx ? updater(p) : p)));
@@ -271,6 +448,9 @@ export function ComicsView({ initialFolder = '' }: { initialFolder?: string }) {
           <p className="page-desc">Tự nhận diện khung thoại (RapidOCR / Vision), xóa sạch chữ gốc bằng OpenCV Inpaint, dịch hàng loạt cả chapter & kéo thả chỉnh chữ.</p>
         </div>
         <div className="row">
+          <button className={`btn ${glossaryOpen ? 'btn-purple' : ''}`} onClick={() => setGlossaryOpen((v) => !v)}>
+            <BookMarked size={14} /> Bảng thuật ngữ
+          </button>
           <select className="select" value={engine} onChange={(e) => setEngine(e.target.value as 'auto' | 'local' | 'vision')}>
             <option value="auto">Tự động (RapidOCR Local → Vision)</option>
             <option value="local">Offline 100% (RapidOCR + Inpaint)</option>
@@ -282,6 +462,8 @@ export function ComicsView({ initialFolder = '' }: { initialFolder?: string }) {
           </select>
         </div>
       </div>
+
+      {glossaryOpen && <GlossaryPanel scope="comics" compact onClose={() => setGlossaryOpen(false)} />}
 
       {/* Controls & Chapter Picker */}
       <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -327,6 +509,14 @@ export function ComicsView({ initialFolder = '' }: { initialFolder?: string }) {
             </button>
           )}
           <button
+            className="btn btn-purple"
+            onClick={startBackgroundJob}
+            disabled={!loadedDir || busy}
+            title={loadedDir ? 'Xử lý mọi trang trong thư mục ở chế độ nền, tự tiếp tục sau khi khởi động lại app' : 'Cần mở chapter từ thư mục / Kho Manga (không áp dụng cho ảnh tải lên lẻ)'}
+          >
+            <Layers size={14} /> Dịch cả chapter (chạy nền)
+          </button>
+          <button
             className="btn"
             disabled={!activePage}
             onClick={() =>
@@ -356,6 +546,38 @@ export function ComicsView({ initialFolder = '' }: { initialFolder?: string }) {
           <button className="btn primary" onClick={handleExportCurrent} disabled={!activePage}>
             <Download size={14} /> Xuất PNG
           </button>
+          {pages.length > 1 && (
+            <button className="btn" onClick={handleExportAll} disabled={exportingAll || busy}>
+              <Images size={14} /> {exportingAll ? 'Đang xuất...' : `Xuất PNG cả chapter (${pages.length})`}
+            </button>
+          )}
+          {openedJobId && (
+            <button className="btn" onClick={saveBubblesToJob} disabled={!activePage} title="Ghi khung thoại đã chỉnh của trang này vào kết quả dịch nền">
+              <Save size={14} /> Lưu chỉnh sửa
+            </button>
+          )}
+        </div>
+
+        <div className="row" style={{ flexWrap: 'wrap' }}>
+          <button
+            className="btn"
+            onClick={handleWebtoonSplit}
+            disabled={!loadedDir || splitting}
+            title={loadedDir ? 'Cắt ảnh dọc rất dài thành các trang tại khoảng trắng giữa các khung' : 'Cần mở chapter từ thư mục'}
+          >
+            <Scissors size={14} /> {splitting ? 'Đang tách...' : 'Tách ảnh dài (webtoon)'}
+          </button>
+          <span className="muted" style={{ fontSize: 12 }}>Chiều cao trang (px, 0 = tự động):</span>
+          <input
+            className="input"
+            type="number"
+            min={0}
+            step={100}
+            style={{ width: 90 }}
+            value={splitHeight}
+            onChange={(e) => setSplitHeight(Math.max(0, Number(e.target.value) || 0))}
+          />
+          {loadedDir && <span className="muted" style={{ fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 420 }}>Thư mục: {loadedDir}</span>}
         </div>
 
         {pages.length > 1 && (
@@ -371,6 +593,53 @@ export function ComicsView({ initialFolder = '' }: { initialFolder?: string }) {
         {msg && <div className="ok-text">{msg}</div>}
         {err && <div className="err-text">{err}</div>}
       </div>
+
+      {comicJobs.length > 0 && (
+        <div className="card">
+          <h2 className="card-title">Dịch nền theo chapter ({comicJobs.length})</h2>
+          <div className="list" style={{ maxHeight: 260, overflowY: 'auto' }}>
+            {comicJobs.map((j) => (
+              <div key={j.id} className="list-item" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 4 }}>
+                <div className="row" style={{ justifyContent: 'space-between' }}>
+                  <strong style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{j.title}</strong>
+                  <div className="row" style={{ flexShrink: 0 }}>
+                    <span className="pill">{JOB_STATUS_LABEL[j.status]} • {j.donePages}/{j.totalPages} trang</span>
+                    {(j.donePages > 0 || j.status === 'done') && (
+                      <button className="btn btn-purple" style={{ padding: '4px 8px' }} onClick={() => openJobResult(j.id)}>
+                        <Eye size={13} /> Mở kết quả
+                      </button>
+                    )}
+                    {(j.status === 'running' || j.status === 'queued') && (
+                      <button className="btn danger" style={{ padding: '4px 8px' }} onClick={() => controlJob(j.id, 'cancel')}>
+                        <XCircle size={13} /> Huỷ
+                      </button>
+                    )}
+                    {(j.status === 'error' || j.status === 'cancelled') && (
+                      <button className="btn" style={{ padding: '4px 8px' }} onClick={() => controlJob(j.id, 'retry')}>
+                        <RotateCcw size={13} /> Thử lại
+                      </button>
+                    )}
+                    {j.status !== 'running' && (
+                      <button className="btn" style={{ padding: '4px 8px' }} title="Xoá tác vụ và kết quả trung gian" onClick={() => controlJob(j.id, 'remove')}>
+                        <Trash2 size={13} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="progress-bar">
+                  <div className="progress-fill" style={{ width: `${j.progress}%`, background: j.status === 'error' ? '#ef4444' : undefined }} />
+                </div>
+                <div className="muted" style={{ fontSize: 11.5 }}>
+                  {j.progress}% • {j.options.targetLang} • {j.options.engine}
+                  {j.currentPage && j.status === 'running' ? ` • đang xử lý ${j.currentPage}` : ''}
+                  {j.failedPages ? ` • ${j.failedPages} trang lỗi` : ''}
+                </div>
+                {j.error && <div className="err-text" style={{ fontSize: 11, margin: 0 }}>{j.error}</div>}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {activePage && (
         <div className="split-2" style={{ gridTemplateColumns: '1.3fr 1fr' }}>

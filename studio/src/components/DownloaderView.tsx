@@ -16,8 +16,34 @@ import {
   FolderOpen,
   CheckCircle2,
   Filter,
+  RotateCcw,
+  RefreshCw,
+  Subtitles,
 } from 'lucide-react';
-import { api, DownloadedFile, DownloadJob, EpisodeItem, HealthResponse, ProbeResult, SearchVideoItem } from '../api';
+import { api, DownloadedFile, EpisodeItem, HealthResponse, ProbeResult, SearchVideoItem } from '../api';
+import { mediaApi, DownloadJobEx, YtDlpInfo, YtDlpUpdateResult } from '../api/media';
+
+const DEFAULT_SUB_LANGS = 'vi,en,zh-Hans,zh-Hant';
+
+const STATUS_LABEL: Record<string, string> = {
+  queued: 'Chờ tải',
+  running: 'Đang tải',
+  done: 'Xong',
+  error: 'Lỗi',
+  cancelled: 'Đã huỷ',
+};
+
+function retryInfo(job: DownloadJobEx): string {
+  const attempts = job.attempts || 0;
+  const max = job.maxAttempts ?? 2;
+  if (job.status === 'queued' && job.retryAt) {
+    return `Gặp lỗi — tự thử lại lần ${attempts}/${max} lúc ${new Date(job.retryAt).toLocaleTimeString('vi-VN')}`;
+  }
+  if (job.status === 'queued' && attempts > 0) return `Đang chờ thử lại (lần ${attempts}/${max})`;
+  if (job.status === 'running' && attempts > 0) return `Đang thử lại lần ${attempts}/${max}`;
+  if (job.status === 'error' && attempts > 0) return `Đã thử ${attempts} lần nhưng vẫn lỗi`;
+  return '';
+}
 
 const PLATFORMS = [
   { id: 'bilibili', label: 'BiliBili (API)', defaultQuery: '__popular__', dot: '#38bdf8' },
@@ -94,7 +120,18 @@ export function DownloaderView({ health, onOpenLibrary }: { health: HealthRespon
   const [probeData, setProbeData] = useState<ProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
 
-  const [jobs, setJobs] = useState<DownloadJob[]>([]);
+  const [jobs, setJobs] = useState<DownloadJobEx[]>([]);
+  // Subtitles + duplicate handling (shared by link download and batch episode download)
+  const [writeSubs, setWriteSubs] = useState(false);
+  const [subLangs, setSubLangs] = useState(DEFAULT_SUB_LANGS);
+  const [forceRedownload, setForceRedownload] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  // yt-dlp version / self-update
+  const [ytPanelOpen, setYtPanelOpen] = useState(false);
+  const [ytInfo, setYtInfo] = useState<YtDlpInfo | null>(null);
+  const [ytUpdating, setYtUpdating] = useState(false);
+  const [ytResult, setYtResult] = useState<YtDlpUpdateResult | null>(null);
+  const [ytErr, setYtErr] = useState<string | null>(null);
   const [files, setFiles] = useState<DownloadedFile[]>([]);
   const [downloadDir, setDownloadDir] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -107,6 +144,7 @@ export function DownloaderView({ health, onOpenLibrary }: { health: HealthRespon
   const [episodes, setEpisodes] = useState<EpisodeItem[]>([]);
   const [selectedEps, setSelectedEps] = useState<number[]>([]);
   const [rangeExpr, setRangeExpr] = useState('1-3, 5');
+  const [epExisting, setEpExisting] = useState<Record<string, boolean>>({});
 
   // Batch Download Progress Modal (matches 00:56-01:22 in video!)
   const [progressModalOpen, setProgressModalOpen] = useState(false);
@@ -116,7 +154,7 @@ export function DownloaderView({ health, onOpenLibrary }: { health: HealthRespon
   const loadJobsAndFiles = async () => {
     try {
       const [j, f, s] = await Promise.all([api.listJobs(), api.listFiles(), api.getSettings()]);
-      setJobs(j.jobs);
+      setJobs(j.jobs as DownloadJobEx[]);
       setFiles(f.files);
       setDownloadDir(s.downloadDir);
     } catch {
@@ -150,7 +188,24 @@ export function DownloaderView({ health, onOpenLibrary }: { health: HealthRespon
 
   useEffect(() => {
     loadJobsAndFiles();
+    mediaApi.ytDlpInfo().then(setYtInfo).catch(() => {});
   }, []);
+
+  // Poll while something is active: jobs can leave "running" for "queued" (auto-retry back-off) and
+  // come back later, which the per-job SSE stream does not cover once it has closed.
+  const hasActive = jobs.some((j) => j.status === 'running' || j.status === 'queued');
+  useEffect(() => {
+    if (!hasActive) return;
+    const t = setInterval(async () => {
+      try {
+        const j = await api.listJobs();
+        setJobs(j.jobs as DownloadJobEx[]);
+      } catch {
+        // ignore
+      }
+    }, 2000);
+    return () => clearInterval(t);
+  }, [hasActive]);
 
   useEffect(() => {
     fetchCatalog(buildQuery(), 1, platform);
@@ -171,22 +226,87 @@ export function DownloaderView({ health, onOpenLibrary }: { health: HealthRespon
     }
   };
 
-  const triggerDownload = async (targetUrl: string, subfolder?: string, prefix?: string, customFormatId?: string) => {
-    setError(null);
-    const job = await api.startDownload({
+  const enqueue = async (targetUrl: string, opts: { subfolder?: string; prefix?: string; customFormatId?: string; force?: boolean } = {}) => {
+    const job = await mediaApi.enqueueDownload({
       url: targetUrl,
       mode,
       quality,
-      formatId: customFormatId || formatId || undefined,
-      subfolder,
-      prefix,
+      formatId: opts.customFormatId || formatId || undefined,
+      subfolder: opts.subfolder,
+      prefix: opts.prefix,
+      writeSubs,
+      subLangs: subLangs.trim() || DEFAULT_SUB_LANGS,
+      force: Boolean(opts.force),
     });
-    setJobs((prev) => [job, ...prev]);
+    setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
     api.streamJob(job.id, (updated) => {
-      setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+      setJobs((prev) => prev.map((j) => (j.id === updated.id ? { ...j, ...updated } : j)));
       if (updated.status === 'done') loadJobsAndFiles();
     });
     return job;
+  };
+
+  /** Single download with a duplicate warning. Returns null when the operator declines. */
+  const triggerDownload = async (targetUrl: string, subfolder?: string, prefix?: string, customFormatId?: string) => {
+    setError(null);
+    setNotice(null);
+    let force = forceRedownload;
+    if (!force) {
+      try {
+        const existing = await mediaApi.checkExisting(targetUrl);
+        if (existing.exists) {
+          const lines = existing.matches.slice(0, 4).map((m) => `• ${m.label}`).join('\n');
+          const ok = window.confirm(`Video này có vẻ đã được tải trước đó:\n${lines}\n\nVẫn tải lại?`);
+          if (!ok) {
+            setNotice('Đã bỏ qua: video đã có trong lịch sử / kho.');
+            return null;
+          }
+          force = true;
+        }
+      } catch {
+        // duplicate check is advisory only
+      }
+    }
+    try {
+      return await enqueue(targetUrl, { subfolder, prefix, customFormatId, force });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Không thêm được vào hàng đợi.');
+      return null;
+    }
+  };
+
+  const handleUpdateYtDlp = async () => {
+    setYtUpdating(true);
+    setYtErr(null);
+    setYtResult(null);
+    try {
+      const r = await mediaApi.updateYtDlp();
+      setYtResult(r);
+      setYtInfo((prev) => (prev ? { ...prev, version: r.newVersion || prev.version } : prev));
+    } catch (e) {
+      setYtErr(e instanceof Error ? e.message : 'Không cập nhật được yt-dlp.');
+    } finally {
+      setYtUpdating(false);
+    }
+  };
+
+  const retryDownload = async (id: string) => {
+    try {
+      const job = await mediaApi.retryDownload(id);
+      setJobs((prev) => prev.map((j) => (j.id === id ? job : j)));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Không thử lại được.');
+    }
+  };
+
+  const removeDownload = async (id: string) => {
+    try {
+      await mediaApi.removeDownload(id);
+      setJobs((prev) => prev.filter((j) => j.id !== id));
+      setBatchJobIds((prev) => prev.filter((x) => x !== id));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Không xoá được.');
+    }
   };
 
   const openEpisodesModal = async (targetUrl: string, fallbackTitle?: string, itemId?: string, thumb?: string | null) => {
@@ -204,6 +324,11 @@ export function DownloaderView({ health, onOpenLibrary }: { health: HealthRespon
       const initial = res.episodes.slice(0, Math.min(3, res.episodes.length)).map((e) => e.index);
       setSelectedEps(initial);
       setRangeExpr(res.episodes.length > 5 ? '1-3, 5' : `1-${res.episodes.length}`);
+      setEpExisting({});
+      mediaApi
+        .checkExistingMany(res.episodes.map((e) => e.url).filter(Boolean))
+        .then(({ results }) => setEpExisting(Object.fromEntries(Object.entries(results).map(([u, r]) => [u, r.exists]))))
+        .catch(() => {});
       if (itemId) {
         setItems((prev) => prev.map((it) => (it.id === itemId ? { ...it, episodes: `${res.total} tập` } : it)));
       }
@@ -215,16 +340,41 @@ export function DownloaderView({ health, onOpenLibrary }: { health: HealthRespon
   };
 
   const downloadSelectedEpisodes = async () => {
-    const chosen = episodes.filter((e) => selectedEps.includes(e.index));
+    let chosen = episodes.filter((e) => selectedEps.includes(e.index));
     if (!chosen.length) return;
+    setError(null);
+    setNotice(null);
+    // Warn about episodes that were already downloaded before queueing the batch.
+    const forceUrls = new Set<string>();
+    if (!forceRedownload) {
+      try {
+        const { results } = await mediaApi.checkExistingMany(chosen.map((e) => e.url).filter(Boolean));
+        const dup = chosen.filter((e) => results[e.url]?.exists);
+        if (dup.length > 0) {
+          const names = dup.slice(0, 8).map((e) => `Tập ${e.index}`).join(', ');
+          const redo = window.confirm(
+            `${dup.length}/${chosen.length} tập đã được tải trước đó (${names}${dup.length > 8 ? '…' : ''}).\n\n` +
+              'OK = tải lại cả những tập này\nHuỷ = bỏ qua các tập đã có, chỉ tải tập mới'
+          );
+          if (redo) dup.forEach((e) => forceUrls.add(e.url));
+          else {
+            chosen = chosen.filter((e) => !results[e.url]?.exists);
+            setNotice(`Đã bỏ qua ${dup.length} tập đã có.`);
+          }
+        }
+      } catch {
+        // advisory only
+      }
+    }
     setEpModalOpen(false);
+    if (!chosen.length) return;
     setBatchTitle(epSeriesTitle);
     setProgressModalOpen(true);
     const ids: string[] = [];
     for (const ep of chosen) {
       try {
         const prefix = `Tap_${String(ep.index).padStart(3, '0')}`;
-        const job = await triggerDownload(ep.url, epSeriesTitle, prefix);
+        const job = await enqueue(ep.url, { subfolder: epSeriesTitle, prefix, force: forceRedownload || forceUrls.has(ep.url) });
         ids.push(job.id);
       } catch {
         // ignore individual start errors
@@ -254,10 +404,48 @@ export function DownloaderView({ health, onOpenLibrary }: { health: HealthRespon
           <h1 className="page-title" style={{ fontSize: 19 }}>Tải video</h1>
           {catalogSource && <span className="pill">Nguồn: {catalogSource}</span>}
         </div>
-        <button className="btn btn-purple" onClick={() => setLinkModalOpen((v) => !v)}>
-          <Link2 size={15} /> Tải qua link
-        </button>
+        <div className="row">
+          <button className={`btn ${ytPanelOpen ? 'btn-purple' : ''}`} onClick={() => setYtPanelOpen((v) => !v)} title="Phiên bản yt-dlp / cập nhật">
+            <RefreshCw size={14} /> yt-dlp {ytInfo?.version || (ytInfo ? 'chưa có' : '…')}
+          </button>
+          <button className="btn btn-purple" onClick={() => setLinkModalOpen((v) => !v)}>
+            <Link2 size={15} /> Tải qua link
+          </button>
+        </div>
       </div>
+
+      {ytPanelOpen && (
+        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="row" style={{ justifyContent: 'space-between' }}>
+            <div>
+              <strong>yt-dlp {ytInfo?.version || 'không chạy được'}</strong>
+              <div className="muted" style={{ fontSize: 11.5 }}>
+                {ytInfo?.path || ''}
+                {ytInfo && ` • ${ytInfo.kind === 'standalone' ? 'Bản chạy độc lập (tự cập nhật được)' : ytInfo.kind === 'pip' ? 'Cài qua pip' : ytInfo.kind === 'package-manager' ? 'Cài qua trình quản lý gói' : 'Không rõ cách cài'}`}
+              </div>
+            </div>
+            <button className="btn btn-purple" disabled={ytUpdating || !ytInfo?.available} onClick={handleUpdateYtDlp}>
+              <RefreshCw size={14} /> {ytUpdating ? 'Đang cập nhật...' : 'Cập nhật yt-dlp'}
+            </button>
+          </div>
+          <div className="muted" style={{ fontSize: 11.5 }}>
+            Trang web đổi cách phát video thường xuyên — nếu tải lỗi hàng loạt, hãy cập nhật yt-dlp trước. Cần tạm dừng các tác vụ đang tải.
+          </div>
+          {ytErr && <div className="err-text">{ytErr}</div>}
+          {ytResult && (
+            <>
+              <div className={ytResult.ok ? 'ok-text' : 'err-text'}>
+                {ytResult.message}
+                {ytResult.oldVersion && ytResult.newVersion && ytResult.oldVersion !== ytResult.newVersion ? ` (${ytResult.oldVersion} → ${ytResult.newVersion})` : ''}
+              </div>
+              {ytResult.hint && ytResult.hint !== ytResult.message && <div className="muted" style={{ fontSize: 12 }}>{ytResult.hint}</div>}
+              {ytResult.log && (
+                <pre style={{ margin: 0, fontSize: 11, color: 'var(--muted)', maxHeight: 140, overflow: 'auto', whiteSpace: 'pre-wrap' }}>{ytResult.log}</pre>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       {ytDlpMissing && (
         <div className="card" style={{ borderColor: 'rgba(248, 113, 113, 0.5)' }}>
@@ -296,6 +484,7 @@ export function DownloaderView({ health, onOpenLibrary }: { health: HealthRespon
               disabled={!url.trim()}
               onClick={async () => {
                 const job = await triggerDownload(url.trim());
+                if (!job) return;
                 setBatchTitle(probeData?.title || url.trim());
                 setBatchJobIds([job.id]);
                 setProgressModalOpen(true);
@@ -306,6 +495,14 @@ export function DownloaderView({ health, onOpenLibrary }: { health: HealthRespon
               <Download size={14} /> Tải ngay
             </button>
           </div>
+          <DownloadOptionsRow
+            writeSubs={writeSubs}
+            setWriteSubs={setWriteSubs}
+            subLangs={subLangs}
+            setSubLangs={setSubLangs}
+            force={forceRedownload}
+            setForce={setForceRedownload}
+          />
           {probeData && (
             <div className="row" style={{ gap: 12, paddingTop: 6, borderTop: '1px solid var(--border)' }}>
               {probeData.thumbnail && <img src={probeData.thumbnail} alt="" style={{ width: 96, height: 56, objectFit: 'cover', borderRadius: 6 }} />}
@@ -400,6 +597,7 @@ export function DownloaderView({ health, onOpenLibrary }: { health: HealthRespon
       </div>
 
       {error && <div className="err-text">{error}</div>}
+      {notice && <div className="ok-text">{notice}</div>}
 
       {queueOpen && (
         <div className="card">
@@ -408,20 +606,37 @@ export function DownloaderView({ health, onOpenLibrary }: { health: HealthRespon
             {jobs.map((job) => (
               <div key={job.id} className="list-item" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
                 <div className="row" style={{ justifyContent: 'space-between' }}>
-                  <strong>{job.filename || job.url}</strong>
-                  <div className="row">
-                    <span className="pill">{job.status.toUpperCase()}</span>
+                  <strong style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{job.filename || job.url}</strong>
+                  <div className="row" style={{ flexShrink: 0 }}>
+                    {job.writeSubs && <span className="pill" title={`Phụ đề: ${job.subLangs || DEFAULT_SUB_LANGS}`}><Subtitles size={11} /> CC</span>}
+                    {job.force && <span className="pill" title="Bỏ qua download archive, tải lại">Tải lại</span>}
+                    <span className="pill">{STATUS_LABEL[job.status] || job.status}</span>
                     {(job.status === 'running' || job.status === 'queued') && (
-                      <button className="btn danger" style={{ padding: '4px 8px' }} onClick={() => api.cancelJob(job.id)}>
+                      <button className="btn danger" style={{ padding: '4px 8px' }} onClick={() => api.cancelJob(job.id).then(loadJobsAndFiles)}>
                         <XCircle size={13} /> Hủy
+                      </button>
+                    )}
+                    {(job.status === 'error' || job.status === 'cancelled') && (
+                      <button className="btn" style={{ padding: '4px 8px' }} onClick={() => retryDownload(job.id)}>
+                        <RotateCcw size={13} /> Thử lại
+                      </button>
+                    )}
+                    {job.status !== 'running' && (
+                      <button className="btn" style={{ padding: '4px 8px' }} title="Xoá khỏi danh sách (không xoá tệp đã tải)" onClick={() => removeDownload(job.id)}>
+                        <Trash2 size={13} /> Xoá khỏi danh sách
                       </button>
                     )}
                   </div>
                 </div>
-                <div className="progress-bar"><div className="progress-fill" style={{ width: `${job.progress}%` }} /></div>
+                <div className="progress-bar"><div className="progress-fill" style={{ width: `${job.status === 'done' ? 100 : job.progress}%`, background: job.status === 'error' ? '#ef4444' : undefined }} /></div>
                 <div className="muted" style={{ fontSize: 12 }}>
                   {job.progress.toFixed(1)}% {job.speed ? `• ${job.speed}` : ''} {job.eta ? `• ETA ${job.eta}` : ''}
+                  {retryInfo(job) && <span style={{ color: '#fbbf24' }}> • {retryInfo(job)}</span>}
                 </div>
+                {job.note && <div className="muted" style={{ fontSize: 11.5 }}>{job.note}</div>}
+                {job.status === 'error' && job.error && (
+                  <div className="err-text" style={{ fontSize: 11, margin: '2px 0 0', wordBreak: 'break-word' }}>{job.error}</div>
+                )}
               </div>
             ))}
             {jobs.length === 0 && <div className="muted">Hàng đợi đang trống.</div>}
@@ -471,6 +686,7 @@ export function DownloaderView({ health, onOpenLibrary }: { health: HealthRespon
                     style={{ width: '100%', justifyContent: 'center' }}
                     onClick={async () => {
                       const job = await triggerDownload(item.url, item.title);
+                      if (!job) return;
                       setBatchTitle(item.title);
                       setBatchJobIds([job.id]);
                       setProgressModalOpen(true);
@@ -550,7 +766,13 @@ export function DownloaderView({ health, onOpenLibrary }: { health: HealthRespon
                             <td><strong>Tập {ep.index}</strong></td>
                             <td style={{ maxWidth: 360, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ep.title}</td>
                             <td>{ep.duration ? `${Math.floor(ep.duration / 60)}:${String(ep.duration % 60).padStart(2, '0')}` : '—'}</td>
-                            <td><span className="muted">Chưa tải</span></td>
+                            <td>
+                              {epExisting[ep.url] ? (
+                                <span style={{ color: '#34d399' }} title="Đã có trong lịch sử tải / kho video">Đã tải</span>
+                              ) : (
+                                <span className="muted">Chưa tải</span>
+                              )}
+                            </td>
                           </tr>
                         );
                       })}
@@ -558,6 +780,16 @@ export function DownloaderView({ health, onOpenLibrary }: { health: HealthRespon
                   </table>
                 </div>
 
+                <div style={{ marginTop: 10 }}>
+                  <DownloadOptionsRow
+                    writeSubs={writeSubs}
+                    setWriteSubs={setWriteSubs}
+                    subLangs={subLangs}
+                    setSubLangs={setSubLangs}
+                    force={forceRedownload}
+                    setForce={setForceRedownload}
+                  />
+                </div>
                 <div className="row" style={{ justifyContent: 'space-between', marginTop: 12 }}>
                   <span className="muted" style={{ fontSize: 12 }}>Lưu vào: {downloadDir}</span>
                   <div className="row">
@@ -626,14 +858,23 @@ export function DownloaderView({ health, onOpenLibrary }: { health: HealthRespon
                 <div key={j.id} className="list-item" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
                   <div className="row" style={{ justifyContent: 'space-between', fontSize: 12 }}>
                     <strong>{j.filename || `Tập ${idx + 1}`}</strong>
-                    <span style={{ color: j.status === 'error' ? '#f87171' : j.status === 'done' ? '#34d399' : undefined }}>
+                    <span className="row" style={{ gap: 6, color: j.status === 'error' ? '#f87171' : j.status === 'done' ? '#34d399' : undefined }}>
                       {j.status === 'done'
                         ? 'Đã tải xong 100%'
                         : j.status === 'error'
                           ? 'Lỗi tải'
-                          : `${j.progress.toFixed(0)}% ${j.speed ? `• ${j.speed}` : ''}`}
+                          : j.status === 'cancelled'
+                            ? 'Đã huỷ'
+                            : `${j.progress.toFixed(0)}% ${j.speed ? `• ${j.speed}` : ''}`}
+                      {(j.status === 'error' || j.status === 'cancelled') && (
+                        <button className="btn" style={{ padding: '2px 8px' }} onClick={() => retryDownload(j.id)}>
+                          <RotateCcw size={12} /> Thử lại
+                        </button>
+                      )}
                     </span>
                   </div>
+                  {retryInfo(j) && <div style={{ fontSize: 11, color: '#fbbf24' }}>{retryInfo(j)}</div>}
+                  {j.note && <div className="muted" style={{ fontSize: 11 }}>{j.note}</div>}
                   <div className="progress-bar"><div className="progress-fill" style={{ width: `${j.status === 'done' ? 100 : j.progress}%`, background: j.status === 'error' ? '#ef4444' : undefined }} /></div>
                   {j.status === 'error' && j.error && (
                     <div className="err-text" style={{ fontSize: 11, margin: '4px 0 0', wordBreak: 'break-word' }}>{j.error}</div>
@@ -658,6 +899,45 @@ export function DownloaderView({ health, onOpenLibrary }: { health: HealthRespon
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+function DownloadOptionsRow({
+  writeSubs,
+  setWriteSubs,
+  subLangs,
+  setSubLangs,
+  force,
+  setForce,
+}: {
+  writeSubs: boolean;
+  setWriteSubs: (v: boolean) => void;
+  subLangs: string;
+  setSubLangs: (v: string) => void;
+  force: boolean;
+  setForce: (v: boolean) => void;
+}) {
+  return (
+    <div className="row" style={{ gap: 12, flexWrap: 'wrap', fontSize: 12.5 }}>
+      <label className="row" style={{ gap: 6, cursor: 'pointer' }}>
+        <input type="checkbox" checked={writeSubs} onChange={(e) => setWriteSubs(e.target.checked)} />
+        <Subtitles size={13} /> Tải kèm phụ đề (.srt)
+      </label>
+      {writeSubs && (
+        <input
+          className="input"
+          style={{ width: 210 }}
+          value={subLangs}
+          onChange={(e) => setSubLangs(e.target.value)}
+          placeholder={DEFAULT_SUB_LANGS}
+          title="Mã ngôn ngữ phụ đề, cách nhau bằng dấu phẩy (vd: vi,en,zh-Hans). Gồm cả phụ đề tự động."
+        />
+      )}
+      <label className="row" style={{ gap: 6, cursor: 'pointer' }} title="Bỏ qua lịch sử tải (download archive) và tải lại kể cả khi video đã có">
+        <input type="checkbox" checked={force} onChange={(e) => setForce(e.target.checked)} />
+        Tải lại dù đã có
+      </label>
     </div>
   );
 }

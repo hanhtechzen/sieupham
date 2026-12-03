@@ -47,9 +47,33 @@ async function ensureBackendRunning() {
       PORT: String(SERVER_PORT),
     },
     windowsHide: true,
-    stdio: 'ignore',
+    // IPC channel lets us ask the server to persist its job queues before we close.
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
   });
   await waitForServer(15000);
+}
+
+function stopBackendGracefully(timeoutMs = 2500) {
+  return new Promise((resolve) => {
+    const proc = serverProcess;
+    serverProcess = null;
+    if (!proc || proc.exitCode !== null) return resolve();
+    const force = setTimeout(() => {
+      try { proc.kill(); } catch { /* ignore */ }
+      resolve();
+    }, timeoutMs);
+    proc.once('exit', () => {
+      clearTimeout(force);
+      resolve();
+    });
+    try {
+      proc.send('shutdown');
+    } catch {
+      clearTimeout(force);
+      try { proc.kill(); } catch { /* ignore */ }
+      resolve();
+    }
+  });
 }
 
 function createWindow() {
@@ -86,6 +110,11 @@ ipcMain.handle('studio:select-folder', async () => {
 
 ipcMain.handle('studio:open-path', async (_event, targetPath) => {
   if (!targetPath) return false;
+  // URLs (e.g. Google OAuth consent) must open in the user's real browser.
+  if (/^https?:\/\//i.test(String(targetPath))) {
+    await shell.openExternal(String(targetPath));
+    return true;
+  }
   await shell.openPath(targetPath);
   return true;
 });
@@ -99,10 +128,13 @@ app.whenReady().then(async () => {
   });
 });
 
-app.on('window-all-closed', () => {
-  if (serverProcess) {
-    try { serverProcess.kill(); } catch { /* ignore */ }
-    serverProcess = null;
-  }
+app.on('window-all-closed', async () => {
+  await stopBackendGracefully();
   if (process.platform !== 'darwin') app.quit();
+});
+
+app.on('before-quit', (event) => {
+  if (!serverProcess) return;
+  event.preventDefault();
+  stopBackendGracefully().then(() => app.quit());
 });
