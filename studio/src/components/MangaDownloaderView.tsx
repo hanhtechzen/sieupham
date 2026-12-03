@@ -93,6 +93,8 @@ export function MangaDownloaderView({ onSendFolderToComics }: { onSendFolderToCo
     try {
       const data = await api.searchManga({ query: q, page: p, source, lang });
       setItems(data.items || []);
+      const notice = (data as { notice?: string }).notice;
+      if (notice) setErr(notice);
       setPage(p);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Không tải được danh sách manga.');
@@ -281,7 +283,7 @@ export function MangaDownloaderView({ onSendFolderToComics }: { onSendFolderToCo
             <div className="row">
               <select className="select" value={source} onChange={(e) => setSource(e.target.value as 'mangadex' | 'comick')}>
                 <option value="mangadex">Nguồn: MangaDex</option>
-                <option value="comick">Nguồn: ComicK</option>
+                <option value="comick" disabled title="ComicK đã ngừng API công khai (chuyển sang comick.dev)">Nguồn: ComicK (ngừng hoạt động)</option>
               </select>
               <select className="select" value={lang} onChange={(e) => setLang(e.target.value)}>
                 <option value="all">Ngôn ngữ: Tất cả</option>

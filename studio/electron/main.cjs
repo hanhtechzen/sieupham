@@ -39,11 +39,19 @@ async function ensureBackendRunning() {
   const bundledNode = path.join(__dirname, '..', '.tools', 'node-v22.14.0-win-x64', 'node.exe');
   const useBundled = fs.existsSync(bundledNode);
 
+  // Installed builds: the app folder may be read-only (Program Files) and is replaced on update,
+  // so settings, queues and caches live in the per-user data folder instead.
+  const dataEnv = app.isPackaged && !process.env.STUDIO_DATA_DIR
+    ? { STUDIO_DATA_DIR: path.join(app.getPath('userData'), 'data') }
+    : {};
+
   serverProcess = spawn(useBundled ? bundledNode : process.execPath, [serverPath], {
+    // The build ships unpacked (asar: false), so this is a real directory in both dev and installed builds.
     cwd: path.join(__dirname, '..'),
     env: {
       ...process.env,
       ...(useBundled ? {} : { ELECTRON_RUN_AS_NODE: '1' }),
+      ...dataEnv,
       PORT: String(SERVER_PORT),
     },
     windowsHide: true,

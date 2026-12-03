@@ -366,6 +366,33 @@ function waitForEditorJob(jobId, timeoutMs = 600000) {
   });
 }
 
+/**
+ * Quick synchronous probe used while building an export: whether the source has an audio stream
+ * (silent clips must not map [0:a]) and its duration. If ffprobe is unavailable we assume audio
+ * exists, which keeps the previous behaviour.
+ */
+function probeSourceSync(filePath) {
+  try {
+    const { spawnSync } = require('child_process');
+    const settings = loadSettings();
+    const r = spawnSync(
+      getFfprobePath(settings.ffmpegPath),
+      ['-v', 'error', '-show_entries', 'stream=codec_type:format=duration', '-of', 'json', filePath],
+      { timeout: 10000, windowsHide: true, encoding: 'utf8' }
+    );
+    if (r.status !== 0 || !r.stdout) return { hasAudio: true, duration: 0, probed: false };
+    const data = JSON.parse(r.stdout);
+    const streams = Array.isArray(data.streams) ? data.streams : [];
+    return {
+      hasAudio: streams.some((st) => st.codec_type === 'audio'),
+      duration: Number(data.format?.duration) || 0,
+      probed: true,
+    };
+  } catch {
+    return { hasAudio: true, duration: 0, probed: false };
+  }
+}
+
 /** "HH:MM:SS(.ms)", "MM:SS" or plain seconds -> seconds (NaN when empty / invalid). */
 function timeToSec(v) {
   if (v === undefined || v === null || v === '') return NaN;
@@ -609,6 +636,7 @@ function buildStudioExportJob(opts) {
   const args = [];
   const trimWindow = buildTrimArgs(opts.startTime, opts.endTime);
   args.push(...trimWindow.before, '-i', inputPath, ...trimWindow.after);
+  const srcInfo = probeSourceSync(inputPath);
 
   const hasVoice = Boolean(opts.voiceoverPath && fs.existsSync(opts.voiceoverPath));
   const hasBgm = Boolean(opts.bgmPath && fs.existsSync(opts.bgmPath));
@@ -680,6 +708,29 @@ function buildStudioExportJob(opts) {
   let useComplexVideo = Boolean(cheSubFilter);
   let videoFilterGraph = '';
 
+  const plannedClips = Array.isArray(opts.videoClips)
+    ? opts.videoClips
+        .map((c) => ({ startSec: Math.max(0, Number(c.startSec) || 0), endSec: Math.max(0, Number(c.endSec) || 0) }))
+        .filter((c) => c.endSec > c.startSec + 0.15)
+    : [];
+  const speedFactor = Number(opts.speed || 1) >= 0.5 && Number(opts.speed || 1) <= 2 ? Number(opts.speed || 1) : 1;
+  const startSec = Math.max(0, timeToSec(opts.startTime) || 0);
+  const sourceSpanSec = plannedClips.length
+    ? plannedClips.reduce((sum, c) => sum + (c.endSec - c.startSec), 0)
+    : trimWindow.durationSec || (srcInfo.duration ? Math.max(0, srcInfo.duration - startSec) : 0);
+  const outDurationSec = sourceSpanSec / speedFactor;
+  // fade_in_out: fade in at 0 and fade out over the last 0.6s (needs the output length).
+  const fadeFilters = () => {
+    if (opts.transitionPreset !== 'fade_in_out') return [];
+    const out = ['fade=t=in:st=0:d=0.6'];
+    if (outDurationSec > 1.5) out.push(`fade=t=out:st=${(outDurationSec - 0.6).toFixed(2)}:d=0.6`);
+    return out;
+  };
+  const opacityVal = Number(opts.opacity !== undefined ? opts.opacity : 1);
+  const opacityFilter = opacityVal < 0.99 && opacityVal >= 0.1
+    ? `eq=brightness=${((opacityVal - 1) * 0.5).toFixed(2)}:contrast=${opacityVal.toFixed(2)}`
+    : '';
+
   if (opts.aspectFill === 'blur_bg') {
     useComplexVideo = true;
     const preChain = vf.length ? `${vf.join(',')},` : '';
@@ -693,9 +744,7 @@ function buildStudioExportJob(opts) {
     if (spd && spd !== 1 && spd >= 0.5 && spd <= 2) {
       postFilters.push(`setpts=${(1 / spd).toFixed(3)}*PTS`);
     }
-    if (opts.transitionPreset === 'fade_in_out') {
-      postFilters.push('fade=t=in:st=0:d=0.6');
-    }
+    postFilters.push(...fadeFilters());
     const fontPath = getWindowsFontPath();
     const fontOpt = fontPath ? `fontfile='${fontPath}':` : '';
     const wmDraw = buildWatermarkDrawtext(opts);
@@ -717,7 +766,7 @@ function buildStudioExportJob(opts) {
     videoFilterGraph =
       `${chePrefix}split=2[bg][fg];` +
       `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=22:4[bgb];` +
-      `[fg]scale=${Math.round(outW * zoomScale)}:${Math.round(outH * zoomScale)}:force_original_aspect_ratio=decrease[fgs];` +
+      `[fg]scale=${Math.round(outW * zoomScale)}:${Math.round(outH * zoomScale)}:force_original_aspect_ratio=decrease${opacityFilter ? `,${opacityFilter}` : ''}[fgs];` +
       `[bgb][fgs]overlay=(W-w)*${posX.toFixed(2)}:(H-h)*${posY.toFixed(2)}${postChain}[vout]`;
   } else {
     if (opts.aspectFill === 'fill') {
@@ -732,10 +781,7 @@ function buildStudioExportJob(opts) {
       }
     }
 
-    const op = Number(opts.opacity !== undefined ? opts.opacity : 1);
-    if (op < 0.99 && op >= 0.1) {
-      vf.push(`eq=brightness=${((op - 1) * 0.5).toFixed(2)}:contrast=${op.toFixed(2)}`);
-    }
+    if (opacityFilter) vf.push(opacityFilter);
 
     const fp = buildFilterPreset(opts.filterPreset);
     if (fp) vf.push(fp);
@@ -747,9 +793,7 @@ function buildStudioExportJob(opts) {
     if (spd && spd !== 1 && spd >= 0.5 && spd <= 2) {
       vf.push(`setpts=${(1 / spd).toFixed(3)}*PTS`);
     }
-    if (opts.transitionPreset === 'fade_in_out') {
-      vf.push('fade=t=in:st=0:d=0.6');
-    }
+    vf.push(...fadeFilters());
 
     const fontPath = getWindowsFontPath();
     const fontOpt = fontPath ? `fontfile='${fontPath}':` : '';
@@ -789,6 +833,7 @@ function buildStudioExportJob(opts) {
   const origVol = opts.muteOriginal ? 0 : Number(opts.volume !== undefined ? opts.volume : 1);
   const voiceVol = Number(opts.voiceVolume !== undefined ? opts.voiceVolume : 1.0);
   const bgmVol = Number(opts.bgmVolume !== undefined ? opts.bgmVolume : 0.22);
+  const useOrigAudio = srcInfo.hasAudio && !opts.muteOriginal && origVol > 0.01 && !opts.replaceOriginalAudio;
 
   if (useComplexVideo || hasVoice || hasBgm || hasMultiClips) {
     const complexParts = [];
@@ -796,7 +841,7 @@ function buildStudioExportJob(opts) {
     let srcA = '[0:a]';
 
     if (hasMultiClips) {
-      const wantOrigA = !opts.muteOriginal && origVol > 0.01 && !opts.replaceOriginalAudio;
+      const wantOrigA = useOrigAudio;
       const concatInputs = [];
       for (let i = 0; i < validClips.length; i++) {
         const c = validClips[i];
@@ -834,7 +879,7 @@ function buildStudioExportJob(opts) {
     if (hasVoice) voiceIdx = nextInputIdx++;
     if (hasBgm) bgmIdx = nextInputIdx++;
 
-    if (!opts.muteOriginal && origVol > 0.01 && !opts.replaceOriginalAudio) {
+    if (useOrigAudio) {
       const af = [];
       if (spd && spd !== 1 && spd >= 0.5 && spd <= 2) af.push(`atempo=${spd}`);
       af.push(`volume=${origVol.toFixed(2)}`);
@@ -860,7 +905,7 @@ function buildStudioExportJob(opts) {
     }
   } else {
     if (vf.length) args.push('-vf', vf.join(','));
-    if (opts.muteOriginal || origVol <= 0.01) {
+    if (opts.muteOriginal || origVol <= 0.01 || !srcInfo.hasAudio) {
       args.push('-an');
     } else {
       const af = [];
@@ -873,9 +918,9 @@ function buildStudioExportJob(opts) {
   const useGpu = isNvencAvailable();
   const cpuTail = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-c:a', 'aac', '-b:a', '192k', '-pix_fmt', 'yuv420p', '-movflags', '+faststart'];
   const gpuTail = ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '23', '-b:v', '0', '-c:a', 'aac', '-b:a', '192k', '-pix_fmt', 'yuv420p', '-movflags', '+faststart'];
-  const targetDurationSec = hasMultiClips
+  const targetDurationSec = outDurationSec || (hasMultiClips
     ? validClips.reduce((s, c) => s + Math.max(0, c.endSec - c.startSec), 0)
-    : trimWindow.durationSec;
+    : trimWindow.durationSec);
 
   return runFfmpegJob({
     action: 'studio_export',

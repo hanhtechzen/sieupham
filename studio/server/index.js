@@ -1,5 +1,6 @@
 const express = require('express');
 const cors = require('cors');
+const { localOnlyGuard, corsOptions, validateExecutableSettings, isServableMediaPath } = require('./security');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -44,6 +45,7 @@ const {
   listExports,
   listBuiltInSfx,
   listLibraryAssets,
+  getExportsDir,
 } = require('./editor');
 const {
   VOICE_CATALOG,
@@ -81,7 +83,9 @@ const {
 const app = express();
 const PORT = Number(process.env.PORT || 3847);
 
-app.use(cors());
+// Only the studio UI may call this API (see server/security.js).
+app.use(localOnlyGuard({ port: PORT }));
+app.use(cors(corsOptions({ port: PORT })));
 app.use(express.json({ limit: '40mb' }));
 
 // Health, binaries & local AI capabilities
@@ -287,6 +291,7 @@ app.get('/api/settings', (_req, res) => {
 
 app.put('/api/settings', (req, res) => {
   try {
+    validateExecutableSettings(req.body || {});
     res.json(publicSettings(saveSettings(mergeIncomingSettings(loadSettings(), req.body || {}))));
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -538,8 +543,10 @@ app.get('/api/editor/filmstrip', async (req, res) => {
 // Media streaming (Range support for <video>, <audio>, <img>)
 app.get('/api/media', (req, res) => {
   const target = String(req.query.path || '');
+  if (!isServableMediaPath(target)) return res.status(403).json({ error: 'Chỉ phát được tệp video / âm thanh / ảnh / phụ đề.' });
   if (!target || !fs.existsSync(target)) return res.status(404).end();
   const stat = fs.statSync(target);
+  if (!stat.isFile()) return res.status(404).end();
   const ext = path.extname(target).toLowerCase();
   const mimeMap = {
     '.mp4': 'video/mp4',
@@ -561,7 +568,11 @@ app.get('/api/media', (req, res) => {
   if (range) {
     const parts = range.replace(/bytes=/, '').split('-');
     const start = parseInt(parts[0], 10);
-    const end = parts[1] ? parseInt(parts[1], 10) : stat.size - 1;
+    const end = parts[1] ? Math.min(parseInt(parts[1], 10), stat.size - 1) : stat.size - 1;
+    if (!Number.isFinite(start) || start < 0 || start > end) {
+      res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+      return res.end();
+    }
     res.writeHead(206, {
       'Content-Range': `bytes ${start}-${end}/${stat.size}`,
       'Accept-Ranges': 'bytes',

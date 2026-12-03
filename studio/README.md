@@ -22,11 +22,15 @@ Clean-room all-in-one Creator Studio (Node + React + Electron + FFmpeg + yt-dlp 
 - **Bảo mật & chi phí**: API key mã hoá AES-256-GCM (khoá chính bảo vệ bằng Windows DPAPI), UI chỉ thấy dạng `••••abcd`; bảng Chi phí AI theo ngày/nhà cung cấp kèm ngưỡng ngân sách.
 
 ## Chạy nhanh (Web + API)
+Cần Node.js 20+ (dùng Node trong `.tools\` nếu có, không thì Node đã cài trên máy). Đặt `ffmpeg.exe`, `ffprobe.exe`, `yt-dlp.exe` vào `studio\.tools\` (hoặc khai báo đường dẫn trong Thiết lập chung).
 ```powershell
-cd c:\HanhN\newapp\studio
-$env:PATH = "c:\HanhN\newapp\studio\.tools\node-v22.14.0-win-x64;" + $env:PATH
+cd <thư mục repo>\studio
+npm install
 npm run dev
 ```
+Hoặc nhấp đúp `N3ON-Studio.bat`: tự cài thư viện, build giao diện lần đầu rồi mở app.
+
+AI cục bộ (faster-whisper, RapidOCR, Demucs, torch…) nên dùng **Python 3.11 hoặc 3.12**: nhiều gói chưa có bản cài cho Python 3.13/3.14. Chọn đường dẫn Python trong Thiết lập chung.
 Mở `http://localhost:5173` (hoặc chạy production: `node server/index.js` rồi mở `http://127.0.0.1:3847`).
 
 ## Chạy bản Desktop (Electron)
@@ -40,6 +44,6 @@ npm run build:exe
 ```
 
 ## Test nhanh (< 1 phút)
-1. Khởi động server: `.\.tools\node-v22.14.0-win-x64\node.exe server/index.js`.
+1. Khởi động server: `node server/index.js`.
 2. Mở `http://127.0.0.1:3847/api/health` — xác nhận `ok: true`, `version: "2.0.0"`, `ytDlp`, `ffmpeg`, `localAi`.
 3. Mở `http://127.0.0.1:3847` — kiểm tra GPU RTX trên sidebar, tạo giọng Edge Neural ở tab **TTS**, duyệt BiliBili ở tab **Tải video**, và chạy 1 luồng ở tab **Auto**.

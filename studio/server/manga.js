@@ -55,35 +55,24 @@ function recordMangaHistory(entry) {
   return state;
 }
 
+const MANGADEX_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Chapters / pages only exist on MangaDex; reject other ids (e.g. old ComicK follows) with a clear message. */
+function assertMangaDexId(id, what) {
+  if (!MANGADEX_ID_RE.test(String(id || ''))) {
+    throw new Error(`Mã ${what} không phải của MangaDex (có thể từ nguồn ComicK đã ngừng hoạt động) — hãy tìm lại bộ truyện trên MangaDex.`);
+  }
+}
+
 async function searchManga({ query = '', page = 1, limit = 16, source = 'mangadex', lang = 'all' }) {
   const offset = (Math.max(1, Number(page) || 1) - 1) * limit;
 
-  if (source === 'comick') {
-    try {
-      const q = query ? `&q=${encodeURIComponent(query)}` : '';
-      const r = await fetch(`https://api.comick.io/v1.0/search?limit=${limit}&page=${page}${q}`, {
-        headers: { 'User-Agent': 'N3ONStudio/2.0' },
-      });
-      if (r.ok) {
-        const list = await r.json();
-        if (Array.isArray(list) && list.length > 0) {
-          return {
-            source: 'comick',
-            page,
-            items: list.map((m) => ({
-              id: m.hid || m.slug,
-              source: 'comick',
-              title: m.title || 'Untitled',
-              status: m.status === 1 ? 'ongoing' : 'completed',
-              thumbnail: m.md_covers?.[0]?.b2key ? `https://meo.comick.pictures/${m.md_covers[0].b2key}` : null,
-            })),
-          };
-        }
-      }
-    } catch {
-      // fall back to MangaDex
-    }
-  }
+  // ComicK closed its public API (api.comick.io no longer answers; the site moved to comick.dev),
+  // so its chapters / pages can't be read. Serve MangaDex results with a clear notice instead of
+  // returning ComicK ids that every chapter / download call would reject.
+  const notice = source === 'comick'
+    ? 'Nguồn ComicK đã ngừng API công khai (trang đã chuyển sang comick.dev) — đang hiển thị kết quả từ MangaDex.'
+    : '';
 
   let url = `https://api.mangadex.org/manga?limit=${limit}&offset=${offset}&includes[]=cover_art&hasAvailableChapters=true&order[followedCount]=desc`;
   if (query && query.trim()) {
@@ -112,10 +101,11 @@ async function searchManga({ query = '', page = 1, limit = 16, source = 'mangade
       thumbnail: rawCover ? `/api/image-proxy?url=${encodeURIComponent(rawCover)}` : null,
     };
   });
-  return { source: 'mangadex', page, total: data.total || items.length, items };
+  return { source: 'mangadex', page, total: data.total || items.length, items, ...(notice ? { notice } : {}) };
 }
 
 async function getMangaChapters(mangaId, lang = 'all') {
+  assertMangaDexId(mangaId, 'truyện');
   const langs = lang === 'all' ? ['vi', 'en', 'ja', 'zh'] : [lang];
   const langQuery = langs.map((l) => `translatedLanguage[]=${encodeURIComponent(l)}`).join('&');
   // includeExternalUrl=0 skips MangaPlus/external-only stubs that have 0 pages on MangaDex at-home
@@ -135,6 +125,7 @@ async function getMangaChapters(mangaId, lang = 'all') {
 }
 
 async function getChapterPages(chapterId) {
+  assertMangaDexId(chapterId, 'chương');
   const r = await fetch(`https://api.mangadex.org/at-home/server/${encodeURIComponent(chapterId)}`, {
     headers: { 'User-Agent': 'N3ONStudio/2.0' },
   });

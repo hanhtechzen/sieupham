@@ -41,7 +41,10 @@
       "dist/**/*",
       "electron/**/*",
       "server/**/*",
-      "package.json"
+      "assets/**/*",
+      ".tools/**/*",
+      "package.json",
+      "!server/**/__pycache__/**"
     ],
     "win": {
       "target": [
@@ -58,6 +61,7 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true
-    }
+    },
+    "asar": false
   }
 }
