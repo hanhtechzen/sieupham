@@ -248,6 +248,9 @@ export function SttView() {
               <select className="select" value={targetLang} onChange={(e) => setTargetLang(e.target.value)}>
                 <option value="Vietnamese">Tiếng Việt</option>
                 <option value="English">Tiếng Anh</option>
+                <option value="Spanish (Latin America)">Tây Ban Nha (Mỹ Latinh)</option>
+                <option value="Spanish (Spain)">Tây Ban Nha (TBN)</option>
+                <option value="Brazilian Portuguese">Bồ Đào Nha (Brasil)</option>
                 <option value="none">Không dịch</option>
               </select>
             </div>

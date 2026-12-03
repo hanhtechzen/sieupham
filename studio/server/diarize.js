@@ -2,6 +2,7 @@
 // Tier 1: resemblyzer / speechbrain embeddings (python worker) when importable.
 // Tier 2: numpy MFCC + pitch k-means with silhouette-chosen k (python worker).
 // Tier 3: pitch-only male/female split computed here in Node from FFmpeg-decoded PCM.
+const { findLanguage } = require('./languages');
 const fs = require('fs');
 const path = require('path');
 const { loadSettings, DATA_DIR, ensureDir } = require('./config');
@@ -194,15 +195,19 @@ const EDGE_GENDER = {
   'zh-CN-YunxiNeural': 'male',
   'ja-JP-NanamiNeural': 'female',
   'ko-KR-SunHiNeural': 'female',
+  'ja-JP-KeitaNeural': 'male',
+  'ko-KR-InJoonNeural': 'male',
+  'es-MX-DaliaNeural': 'female',
+  'es-MX-JorgeNeural': 'male',
+  'es-ES-ElviraNeural': 'female',
+  'es-ES-AlvaroNeural': 'male',
+  'pt-BR-FranciscaNeural': 'female',
+  'pt-BR-AntonioNeural': 'male',
 };
 
 function langKeyFromTarget(targetLang) {
-  const t = String(targetLang || '').toLowerCase();
-  if (/english|anh|^en/.test(t)) return 'en';
-  if (/chinese|trung|^zh/.test(t)) return 'zh';
-  if (/japan|nhật|nhat|^ja/.test(t)) return 'ja';
-  if (/korea|hàn|han|^ko/.test(t)) return 'ko';
-  return 'vi';
+  // Same keys as the voice catalog's `lang` field ('vi', 'en', 'es', 'es-MX', 'pt-BR', 'zh', 'ja', 'ko').
+  return findLanguage(targetLang).key;
 }
 
 /** Which provider a voice id belongs to, so per-speaker overrides can mix catalogs. */
