@@ -41,7 +41,13 @@
       "dist/**/*",
       "electron/**/*",
       "server/**/*",
-      "package.json"
+      "assets/**/*",
+      ".tools/*.exe",
+      ".tools/node-v22.14.0-win-x64/**/*",
+      "!.tools/py-ai/**/*",
+      "!.tools/python/**/*",
+      "package.json",
+      "!server/**/__pycache__/**"
     ],
     "win": {
       "target": [
@@ -58,6 +64,7 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true
-    }
+    },
+    "asar": false
   }
 }

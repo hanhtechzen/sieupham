@@ -1,4 +1,4 @@
-const API_BASE =
+export const API_BASE =
   typeof window !== 'undefined' && window.location.protocol === 'file:'
     ? 'http://127.0.0.1:3847'
     : '';
@@ -54,6 +54,9 @@ export interface StudioSettings {
   proxyUrl: string;
   theme: 'dark' | 'midnight' | 'light';
   accentColor: string;
+  /** Masked hints for stored secrets (dotted path -> '••••abcd'); secret fields themselves come back empty. */
+  secretHints?: Record<string, string>;
+  secretStorage?: { scheme: 'none' | 'dpapi' | 'plain'; protected: boolean; warning: string | null };
 }
 
 export interface ProbeResult {
@@ -233,6 +236,9 @@ export interface LocalMangaSeries {
 export interface WorkflowRun {
   id: string;
   name: string;
+  trigger?: string;
+  workflowId?: string;
+  published?: Array<{ platform: string; jobId: string; url: string }>;
   status: 'running' | 'done' | 'error' | 'cancelled';
   paused: boolean;
   currentNodeId: string | null;
@@ -244,7 +250,7 @@ export interface WorkflowRun {
   finishedAt: string | null;
 }
 
-async function req<T>(path: string, init?: RequestInit): Promise<T> {
+export async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     headers: { 'Content-Type': 'application/json' },
     ...init,
@@ -389,6 +395,12 @@ export const api = {
     addDubSub?: boolean;
     autoCheSub?: boolean;
     outputDir?: string;
+    /** Separate vocals from music/SFX so the dub can sit on the full original background. */
+    keepBackground?: boolean;
+    /** Detect speakers and give each one its own voice. */
+    multiSpeaker?: boolean;
+    /** Optional speaker label -> voice id overrides (e.g. { S1: 'vi-VN-NamMinhNeural' }). */
+    speakerVoices?: Record<string, string>;
   }) =>
     req<{
       audioPath: string;
@@ -398,9 +410,17 @@ export const api = {
       originalSrtPath: string;
       dubSrtPath: string;
       dubbedSrt: string;
-      cues?: Array<{ id: string; index: number; startTc: string; endTc: string; startSec: number; endSec: number; text: string; audioPath?: string; audioName?: string; audioDurSec?: number }>;
+      cues?: Array<{ id: string; index: number; startTc: string; endTc: string; startSec: number; endSec: number; text: string; audioPath?: string; audioName?: string; audioDurSec?: number; speaker?: string }>;
       autoCheSub: boolean;
       cueCount: number;
+      /** Instrumental / background stem (present when keepBackground was requested and succeeded). */
+      backgroundPath?: string;
+      separationProvider?: string;
+      /** Dub mixed over the background stem at full level (ready-to-use master). */
+      mixedAudioPath?: string;
+      speakerProvider?: string;
+      warnings?: string[];
+      speakers?: Array<{ id: string; voice: string; cueCount: number; gender?: 'male' | 'female' | 'unknown' }>;
     }>('/api/editor/dubbing', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -458,8 +478,8 @@ export const api = {
   listTtsQueue: () => req<{ queue: TtsQueueItem[] }>('/api/voiceover/tts/queue'),
   enqueueTts: (items: Array<Record<string, unknown>>) =>
     req<{ added: TtsQueueItem[] }>('/api/voiceover/tts/queue', { method: 'POST', body: JSON.stringify({ items }) }),
-  transcribeMedia: (filePath: string, opts?: { model?: string; language?: string; mode?: string }) =>
-    req<{ srt: string; provider: string; language?: string }>('/api/voiceover/transcribe', {
+  transcribeMedia: (filePath: string, opts?: { model?: string; language?: string; mode?: string; words?: boolean }) =>
+    req<{ srt: string; provider: string; language?: string; words?: Array<{ word: string; start: number; end: number }> }>('/api/voiceover/transcribe', {
       method: 'POST',
       body: JSON.stringify({ filePath, ...(opts || {}) }),
     }),
@@ -525,4 +545,41 @@ export const api = {
     }),
   runPipeline: (payload: { inputPath: string; makeShorts: boolean; extractAudio: boolean }) =>
     req<{ jobs: EditorJob[] }>('/api/automation/pipeline', { method: 'POST', body: JSON.stringify(payload) }),
+  // Unified task dashboard (downloads, renders, TTS, STT, manga, workflow runs)
+  listTasks: () => req<{ tasks: StudioTask[]; counts: Record<string, number> }>('/api/tasks'),
+  controlTask: (kind: StudioTask['kind'], id: string, action: 'cancel' | 'retry' | 'remove' | 'pause' | 'resume') =>
+    req<{ ok: boolean }>(`/api/tasks/${kind}/${encodeURIComponent(id)}/${action}`, { method: 'POST' }),
+  clearFinishedTasks: () => req<{ ok: boolean; removed: number }>('/api/tasks/clear-finished', { method: 'POST' }),
+  // Shared glossary (subtitles, dubbing, comics)
+  listGlossary: () => req<{ entries: GlossaryEntry[] }>('/api/glossary'),
+  saveGlossaryEntry: (entry: Partial<GlossaryEntry> & { source: string; target: string }) =>
+    req<GlossaryEntry>('/api/glossary', { method: 'POST', body: JSON.stringify(entry) }),
+  deleteGlossaryEntry: (id: string) => req<{ ok: boolean }>(`/api/glossary/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  importGlossary: (text: string, replace = false) =>
+    req<{ imported: number; total: number }>('/api/glossary/import', { method: 'POST', body: JSON.stringify({ text, replace }) }),
 };
+
+export interface StudioTask {
+  kind: 'download' | 'render' | 'tts' | 'stt' | 'manga' | 'workflow' | 'comics' | 'shorts' | 'publish';
+  id: string;
+  title: string;
+  detail: string;
+  status: 'queued' | 'running' | 'done' | 'error' | 'cancelled' | 'paused';
+  progress: number;
+  error: string | null;
+  attempts?: number;
+  outputPath: string;
+  createdAt: string;
+  finishedAt: string | null;
+  logs: string[];
+}
+
+export interface GlossaryEntry {
+  id: string;
+  source: string;
+  target: string;
+  note: string;
+  scope: 'all' | 'subtitle' | 'comics';
+  caseSensitive: boolean;
+  updatedAt: string;
+}

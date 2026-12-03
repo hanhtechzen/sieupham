@@ -1,4 +1,6 @@
 const { loadSettings } = require('./config');
+const { glossaryPrompt, protectTerms, enforceTargets } = require('./glossary');
+const { recordUsage, estimateTokens } = require('./usage');
 
 const AI_PROVIDERS = [
   { id: 'gemini', label: 'Google Gemini', defaultModel: 'gemini-2.0-flash', kind: 'gemini', vision: true },
@@ -73,7 +75,13 @@ async function callGemini({ apiKey, model, prompt, system, imageBase64, mimeType
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error?.message || `Gemini HTTP ${res.status}`);
-  return (data.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+  const um = data.usageMetadata || null;
+  return {
+    text: (data.candidates?.[0]?.content?.parts?.[0]?.text || '').trim(),
+    usage: um
+      ? { inputTokens: um.promptTokenCount, outputTokens: (um.candidatesTokenCount || 0) + (um.thoughtsTokenCount || 0) }
+      : null,
+  };
 }
 
 async function callAnthropic({ apiKey, model, prompt, system, imageBase64, mimeType }) {
@@ -102,7 +110,14 @@ async function callAnthropic({ apiKey, model, prompt, system, imageBase64, mimeT
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error?.message || `Anthropic HTTP ${res.status}`);
-  return (data.content?.map((c) => c.text || '').join('') || '').trim();
+  const u = data.usage || null;
+  return {
+    text: (data.content?.map((c) => c.text || '').join('') || '').trim(),
+    // Cache writes/reads are input tokens too (billed at different rates; counted at the base rate here).
+    usage: u
+      ? { inputTokens: (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0), outputTokens: u.output_tokens }
+      : null,
+  };
 }
 
 async function callOpenAiCompatible({ baseUrl, apiKey, model, prompt, system, imageBase64, mimeType }) {
@@ -130,7 +145,13 @@ async function callOpenAiCompatible({ baseUrl, apiKey, model, prompt, system, im
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error?.message || `API HTTP ${res.status}`);
-  return (data.choices?.[0]?.message?.content || '').trim();
+  const u = data.usage || null;
+  return {
+    text: (data.choices?.[0]?.message?.content || '').trim(),
+    usage: u && (u.prompt_tokens !== undefined || u.completion_tokens !== undefined)
+      ? { inputTokens: u.prompt_tokens, outputTokens: u.completion_tokens }
+      : null,
+  };
 }
 
 async function callOllama({ baseUrl, model, prompt, system, imageBase64 }) {
@@ -150,7 +171,12 @@ async function callOllama({ baseUrl, model, prompt, system, imageBase64 }) {
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || `Ollama HTTP ${res.status}`);
-  return (data.response || '').trim();
+  return {
+    text: (data.response || '').trim(),
+    usage: data.prompt_eval_count !== undefined || data.eval_count !== undefined
+      ? { inputTokens: data.prompt_eval_count, outputTokens: data.eval_count }
+      : null,
+  };
 }
 
 async function generateText({ prompt, system = '', provider = 'auto', model = '', imageBase64 = '', mimeType = 'image/png' }) {
@@ -162,22 +188,28 @@ async function generateText({ prompt, system = '', provider = 'auto', model = ''
   const useModel = model || (settings.activeAiProvider === meta.id && settings.activeAiModel) || meta.defaultModel;
   const apiKey = resolveKey(settings, meta.id);
 
-  let text = '';
+  let result;
   if (meta.kind === 'gemini') {
-    text = await callGemini({ apiKey, model: useModel, prompt, system, imageBase64, mimeType });
+    result = await callGemini({ apiKey, model: useModel, prompt, system, imageBase64, mimeType });
   } else if (meta.kind === 'anthropic') {
-    text = await callAnthropic({ apiKey, model: useModel, prompt, system, imageBase64, mimeType });
+    result = await callAnthropic({ apiKey, model: useModel, prompt, system, imageBase64, mimeType });
   } else if (meta.kind === 'ollama') {
-    text = await callOllama({ baseUrl: settings.ollamaBaseUrl, model: useModel, prompt, system, imageBase64 });
+    result = await callOllama({ baseUrl: settings.ollamaBaseUrl, model: useModel, prompt, system, imageBase64 });
   } else if (meta.kind === 'lmstudio') {
-    text = await callOpenAiCompatible({ baseUrl: settings.lmStudioBaseUrl, apiKey: 'lm-studio', model: useModel, prompt, system, imageBase64, mimeType });
+    result = await callOpenAiCompatible({ baseUrl: settings.lmStudioBaseUrl, apiKey: 'lm-studio', model: useModel, prompt, system, imageBase64, mimeType });
   } else if (meta.kind === 'custom') {
     if (!settings.customBaseUrl) throw new Error('Chưa cấu hình Custom Base URL trong Thiết lập chung.');
-    text = await callOpenAiCompatible({ baseUrl: settings.customBaseUrl, apiKey, model: useModel, prompt, system, imageBase64, mimeType });
+    result = await callOpenAiCompatible({ baseUrl: settings.customBaseUrl, apiKey, model: useModel, prompt, system, imageBase64, mimeType });
   } else {
-    text = await callOpenAiCompatible({ baseUrl: meta.baseUrl, apiKey, model: useModel, prompt, system, imageBase64, mimeType });
+    result = await callOpenAiCompatible({ baseUrl: meta.baseUrl, apiKey, model: useModel, prompt, system, imageBase64, mimeType });
   }
-  return { text, provider: meta.id, model: useModel };
+  const text = result.text;
+  const reported = result.usage;
+  const usage = reported
+    ? { inputTokens: Number(reported.inputTokens) || 0, outputTokens: Number(reported.outputTokens) || 0, estimated: false }
+    : { inputTokens: estimateTokens(`${system}${prompt}`), outputTokens: estimateTokens(text), estimated: true };
+  recordUsage({ provider: meta.id, model: useModel, kind: imageBase64 ? 'vision' : 'llm', ...usage });
+  return { text, provider: meta.id, model: useModel, usage };
 }
 
 function mapLangCode(lang) {
@@ -273,34 +305,70 @@ async function freeGoogleTranslate(text, targetLang = 'vi', sourceLang = 'auto')
   return out.join('\n');
 }
 
-async function translateBatchLines(lines, targetLang = 'Vietnamese', provider = 'auto', sourceLang = 'auto') {
-  if (!Array.isArray(lines) || lines.length === 0) return { lines: [], provider: 'none' };
-  const settings = loadSettings();
+const LLM_BATCH_LINES = 40;
 
-  if (provider !== 'google-translate') {
-    const meta = pickProvider(settings, provider, false);
+async function llmTranslateChunk(chunk, targetLang, providerId, scope, contextBefore) {
+  const numbered = chunk.map((t, i) => `[${i}] ${t}`).join('\n');
+  const ctx = contextBefore.length
+    ? `\nPrevious lines (context only, do NOT translate or return them):\n${contextBefore.join('\n')}\n`
+    : '';
+  const prompt =
+    `Translate each numbered line below into ${targetLang}. Keep natural conversational tone and keep character names consistent. ` +
+    `Return ONLY a JSON array of translated strings in the exact same order and length (${chunk.length} items). No markdown fences.` +
+    glossaryPrompt(chunk.join('\n'), scope) +
+    ctx +
+    `\n\n${numbered}`;
+  const res = await generateText({ prompt, provider: providerId });
+  const cleaned = res.text.replace(/```json|```/g, '').trim();
+  const start = cleaned.indexOf('[');
+  const end = cleaned.lastIndexOf(']');
+  const parsed = JSON.parse(start >= 0 && end > start ? cleaned.slice(start, end + 1) : cleaned);
+  if (!Array.isArray(parsed) || parsed.length !== chunk.length) {
+    throw new Error(`LLM trả về ${Array.isArray(parsed) ? parsed.length : 0}/${chunk.length} dòng`);
+  }
+  return { lines: parsed.map(String), provider: res.provider };
+}
+
+async function googleTranslateLines(lines, targetLang, sourceLang, scope) {
+  const guarded = protectTerms(lines.map((l) => String(l || '').replace(/\r?\n/g, ' ')), scope);
+  const translated = await freeGoogleTranslate(guarded.lines.join('\n'), targetLang, sourceLang);
+  const split = guarded.restore(translated.split(/\r?\n/));
+  return lines.map((orig, i) => (split[i] !== undefined ? split[i].trim() : orig));
+}
+
+/**
+ * Translate lines keeping the exact count. LLM providers get batches of 40 lines with the
+ * glossary + a little preceding context; any batch that fails falls back to Google Translate
+ * (with glossary terms protected) so long SRT files never fail as a whole.
+ */
+async function translateBatchLines(lines, targetLang = 'Vietnamese', provider = 'auto', sourceLang = 'auto', opts = {}) {
+  if (!Array.isArray(lines) || lines.length === 0) return { lines: [], provider: 'none' };
+  const scope = opts.scope || 'all';
+  const settings = loadSettings();
+  const meta = provider !== 'google-translate' ? pickProvider(settings, provider, false) : null;
+
+  const out = new Array(lines.length);
+  const usedProviders = new Set();
+  for (let i = 0; i < lines.length; i += LLM_BATCH_LINES) {
+    const chunk = lines.slice(i, i + LLM_BATCH_LINES).map((l) => String(l ?? ''));
+    let done = null;
     if (meta) {
-      const numbered = lines.map((t, i) => `[${i}] ${t}`).join('\n');
-      const prompt = `Translate each numbered line below into ${targetLang}. Keep natural conversational tone. Return ONLY a JSON array of translated strings in the exact same order and length (${lines.length} items). No markdown fences.\n\n${numbered}`;
       try {
-        const res = await generateText({ prompt, provider: meta.id });
-        const cleaned = res.text.replace(/```json|```/g, '').trim();
-        const parsed = JSON.parse(cleaned);
-        if (Array.isArray(parsed) && parsed.length === lines.length) {
-          return { lines: parsed.map(String), provider: meta.id };
-        }
+        const res = await llmTranslateChunk(chunk, targetLang, meta.id, scope, lines.slice(Math.max(0, i - 3), i));
+        done = res.lines;
+        usedProviders.add(res.provider);
       } catch {
-        // fallback to Google Translate below
+        // fall back to Google for this chunk only
       }
     }
+    if (!done) {
+      done = await googleTranslateLines(chunk, targetLang, sourceLang, scope);
+      usedProviders.add('google-translate');
+    }
+    for (let j = 0; j < chunk.length; j++) out[i + j] = done[j];
   }
-
-  // Free Google Translate preserving line count via separator
-  const joined = lines.map((l) => String(l || '').replace(/\r?\n/g, ' ')).join('\n');
-  const translated = await freeGoogleTranslate(joined, targetLang, sourceLang);
-  const split = translated.split(/\r?\n/);
-  const result = lines.map((orig, i) => (split[i] !== undefined ? split[i].trim() : orig));
-  return { lines: result, provider: 'google-translate' };
+  const final = enforceTargets(out, lines, scope);
+  return { lines: final, provider: Array.from(usedProviders).join(' + ') || 'none' };
 }
 
 module.exports = {

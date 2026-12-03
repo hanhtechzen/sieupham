@@ -55,6 +55,10 @@ def cmd_probe(args):
         "vieneu",
         "chatterbox",
         "torch",
+        "torchaudio",
+        "demucs",
+        "resemblyzer",
+        "speechbrain",
     ]
     res = {m: has_mod(m) for m in mods}
     res["python_version"] = sys.version.split()[0]
@@ -132,10 +136,13 @@ def cmd_whisper(args):
     audio_np = decode_audio_ffmpeg(args.input, args.ffmpeg or "ffmpeg")
     lang = None if (not args.lang or args.lang == "auto") else args.lang
     total_dur = float(len(audio_np)) / 16000.0
+    want_words = bool(getattr(args, "words", False))
 
     # Pass 1: Fast beam_size=1 + sensitive VAD (runs in ~1.5-3s on RTX CUDA, ~8s on 12-thread CPU)
     def _run_transcribe(use_vad):
         kwargs = dict(language=lang, beam_size=1, condition_on_previous_text=False)
+        if want_words:
+            kwargs["word_timestamps"] = True
         if use_vad:
             kwargs["vad_filter"] = True
             kwargs["vad_parameters"] = dict(threshold=0.22, min_speech_duration_ms=200, min_silence_duration_ms=900, speech_pad_ms=300)
@@ -169,6 +176,7 @@ def cmd_whisper(args):
             info = info2
 
     srt_blocks = []
+    words_out = []
     idx = 1
     prev_txt = ""
     for seg in seg_list:
@@ -176,6 +184,22 @@ def cmd_whisper(args):
         if not txt or txt == prev_txt:
             continue
         prev_txt = txt
+        if want_words:
+            for w in getattr(seg, "words", None) or []:
+                wtxt = (getattr(w, "word", "") or "").strip()
+                if not wtxt:
+                    continue
+                ws = float(getattr(w, "start", 0.0) or 0.0)
+                we = float(getattr(w, "end", ws) or ws)
+                words_out.append(
+                    {
+                        "word": wtxt,
+                        "start": round(ws, 3),
+                        "end": round(max(we, ws + 0.05), 3),
+                        "prob": round(float(getattr(w, "probability", 0.0) or 0.0), 3),
+                        "segment": idx - 1,
+                    }
+                )
         start_t = float(seg.start)
         raw_end = float(seg.end)
         # Clamp Whisper silence/music-stretched segments so a single line never spans 60s
@@ -186,15 +210,16 @@ def cmd_whisper(args):
         srt_blocks.append(f"{idx}\n{fmt_srt_time(start_t)} --> {fmt_srt_time(end_t)}\n{txt}\n")
         idx += 1
 
-    emit_json(
-        {
-            "ok": True,
-            "language": getattr(info, "language", lang or "unknown"),
-            "duration": getattr(info, "duration", 0),
-            "srt": "\n".join(srt_blocks).strip(),
-            "provider": f"faster-whisper-{model_name}-{used_device}",
-        }
-    )
+    result = {
+        "ok": True,
+        "language": getattr(info, "language", lang or "unknown"),
+        "duration": getattr(info, "duration", 0),
+        "srt": "\n".join(srt_blocks).strip(),
+        "provider": f"faster-whisper-{model_name}-{used_device}",
+    }
+    if want_words:
+        result["words"] = words_out
+    emit_json(result)
 
 
 def cmd_m2m100(args):
@@ -452,9 +477,68 @@ def cmd_edge_tts_batch(args):
     emit_json({"ok": True, "results": results, "provider": f"edge-tts-batch:{voice}"})
 
 
+def cmd_demucs(args):
+    """Vocal / accompaniment split with Demucs (--two-stems=vocals). Emits vocals + no_vocals paths."""
+    import demucs.separate
+
+    payload = json.loads(open(args.input, "r", encoding="utf-8-sig").read())
+    src = payload.get("input") or ""
+    out_dir = payload.get("out_dir") or ""
+    model = payload.get("model") or "htdemucs"
+    if not src or not os.path.isfile(src):
+        raise RuntimeError("Không tìm thấy tệp âm thanh nguồn cho Demucs.")
+    os.makedirs(out_dir, exist_ok=True)
+
+    device = "cpu"
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            device = "cuda"
+    except Exception:
+        device = "cpu"
+
+    argv = ["--two-stems", "vocals", "-n", model, "-d", device, "-o", out_dir, src]
+    try:
+        demucs.separate.main(argv)
+    except SystemExit as e:
+        if e.code not in (0, None):
+            raise RuntimeError(f"Demucs dừng với mã {e.code}")
+
+    vocals, background = "", ""
+    for root, _dirs, files in os.walk(out_dir):
+        for f in files:
+            stem = os.path.splitext(f)[0]
+            if stem == "no_vocals":
+                background = os.path.join(root, f)
+            elif stem == "vocals":
+                vocals = os.path.join(root, f)
+    if not background:
+        raise RuntimeError("Demucs chạy xong nhưng không thấy tệp no_vocals.")
+    emit_json({"ok": True, "vocalsPath": vocals, "backgroundPath": background, "provider": f"demucs-{model}-{device}"})
+
+
+def cmd_diarize(args):
+    """Cluster dialogue cues into speakers. Needs numpy; neural embeddings are used when importable."""
+    import speaker_cluster as sc
+
+    payload = json.loads(open(args.input, "r", encoding="utf-8-sig").read())
+    cues = payload.get("cues") or []
+    max_speakers = max(1, min(6, int(payload.get("max_speakers") or 4)))
+    audio = sc.read_audio_16k(payload.get("media") or "", args.ffmpeg or "ffmpeg")
+    prefer = payload.get("prefer") or ["resemblyzer", "speechbrain", "mfcc"]
+    res = sc.diarize(audio, cues, max_speakers=max_speakers, model_dir=args.model_dir or "", prefer=prefer)
+    res["ok"] = True
+    emit_json(res)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("task", choices=["probe", "edge_tts", "edge_tts_batch", "whisper", "m2m100", "vieneu", "chatterbox", "comic_ocr"])
+    parser.add_argument(
+        "task",
+        choices=["probe", "edge_tts", "edge_tts_batch", "whisper", "m2m100", "vieneu", "chatterbox", "comic_ocr", "demucs", "diarize"],
+    )
+    parser.add_argument("--words", action="store_true")
     parser.add_argument("--input", default="")
     parser.add_argument("--output", default="")
     parser.add_argument("--model", default="small")
@@ -483,6 +567,10 @@ def main():
             cmd_chatterbox(args)
         elif args.task == "comic_ocr":
             cmd_comic_ocr(args)
+        elif args.task == "demucs":
+            cmd_demucs(args)
+        elif args.task == "diarize":
+            cmd_diarize(args)
     except Exception as e:
         print(json.dumps({"ok": False, "error": str(e), "trace": traceback.format_exc()}, ensure_ascii=False))
         sys.exit(1)

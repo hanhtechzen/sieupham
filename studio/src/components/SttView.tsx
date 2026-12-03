@@ -1,6 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import { Mic, FolderOpen, Play, VolumeX, ListChecks, Copy, Plus } from 'lucide-react';
+import { Mic, FolderOpen, Play, VolumeX, ListChecks, Copy, Plus, BookMarked, Music } from 'lucide-react';
 import { api, DownloadedFile, SttQueueItem } from '../api';
+import { audioApi, AudioCapabilities, SeparationResult } from '../api/audio';
+import { GlossaryPanel } from './GlossaryPanel';
+
+const SEPARATION_LABEL: Record<AudioCapabilities['separation'], string> = {
+  demucs: 'Demucs AI (chất lượng cao)',
+  'ffmpeg-center-cancel': 'FFmpeg khử kênh giữa (gần đúng, cần stereo)',
+  none: 'Chưa khả dụng — cần FFmpeg hoặc Demucs',
+};
 
 export function SttView() {
   const [files, setFiles] = useState<DownloadedFile[]>([]);
@@ -18,6 +26,11 @@ export function SttView() {
   const [muted, setMuted] = useState(false);
   const [queue, setQueue] = useState<SttQueueItem[]>([]);
   const [queueOpen, setQueueOpen] = useState(false);
+  const [glossaryOpen, setGlossaryOpen] = useState(false);
+  const [audioCaps, setAudioCaps] = useState<AudioCapabilities | null>(null);
+  const [sepBusy, setSepBusy] = useState(false);
+  const [sepResult, setSepResult] = useState<SeparationResult | null>(null);
+  const [sepErr, setSepErr] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   const loadAll = () => {
@@ -30,6 +43,7 @@ export function SttView() {
 
   useEffect(() => {
     loadAll();
+    audioApi.capabilities().then(setAudioCaps).catch(() => setAudioCaps(null));
   }, []);
 
   useEffect(() => {
@@ -97,6 +111,25 @@ export function SttView() {
     }
   };
 
+  const handleSeparate = async () => {
+    if (!sourcePath) {
+      setSepErr('Vui lòng chọn tệp video hoặc âm thanh nguồn.');
+      return;
+    }
+    setSepBusy(true);
+    setSepErr(null);
+    setSepResult(null);
+    try {
+      const res = await audioApi.separate(sourcePath);
+      setSepResult(res);
+      if (!res.backgroundPath) setSepErr(res.message || 'Không tách được nhạc nền.');
+    } catch (e) {
+      setSepErr(e instanceof Error ? e.message : 'Lỗi tách giọng / nhạc nền.');
+    } finally {
+      setSepBusy(false);
+    }
+  };
+
   const togglePlay = () => {
     if (!audioRef.current) return;
     if (audioRef.current.paused) audioRef.current.play();
@@ -148,7 +181,7 @@ export function SttView() {
 
       <div className="split-2" style={{ gridTemplateColumns: '1fr 1.2fr', flex: 1, minHeight: 0 }}>
         {/* Left Config */}
-        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12, overflowY: 'auto', minHeight: 0 }}>
           <div>
             <div className="field-label">Tệp nguồn</div>
             <div className="row">
@@ -241,7 +274,51 @@ export function SttView() {
               </select>
             </div>
           </div>
+
+          <div className="row" style={{ justifyContent: 'space-between' }}>
+            <span className="muted" style={{ fontSize: 11.5 }}>Tên nhân vật, địa danh được dịch thống nhất theo bảng thuật ngữ.</span>
+            <button className={`btn ${glossaryOpen ? 'btn-active-tab' : ''}`} onClick={() => setGlossaryOpen((v) => !v)}>
+              <BookMarked size={14} /> Bảng thuật ngữ
+            </button>
+          </div>
+          {glossaryOpen && <GlossaryPanel scope="subtitle" compact onClose={() => setGlossaryOpen(false)} />}
           {err && <div className="err-text">{err}</div>}
+
+          <div style={{ borderTop: '1px solid var(--border)', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="row" style={{ justifyContent: 'space-between' }}>
+              <div className="field-label" style={{ margin: 0 }}>Tách giọng / nhạc nền</div>
+              {audioCaps && <span className="pill">{SEPARATION_LABEL[audioCaps.separation]}</span>}
+            </div>
+            <div className="muted" style={{ fontSize: 11.5 }}>
+              Tách lời thoại khỏi nhạc nền + hiệu ứng để lồng tiếng mà vẫn giữ nguyên nhạc gốc.
+            </div>
+            <button className="btn btn-purple" disabled={sepBusy || !sourcePath} onClick={handleSeparate}>
+              <Music size={14} /> {sepBusy ? 'Đang tách (có thể mất vài phút)...' : 'Tách giọng / nhạc nền'}
+            </button>
+            {sepErr && <div className="err-text">{sepErr}</div>}
+            {sepResult?.backgroundPath && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div className="ok-text" style={{ margin: 0 }}>
+                  Xong ({sepResult.provider}){sepResult.approximate ? ' — kết quả gần đúng' : ''}
+                </div>
+                <div className="field-label" style={{ margin: 0 }}>Nhạc nền</div>
+                <audio controls src={api.mediaUrl(sepResult.backgroundPath)} style={{ width: '100%', height: 34 }} />
+                <div className="muted" style={{ fontSize: 11, wordBreak: 'break-all' }}>{sepResult.backgroundPath}</div>
+                {sepResult.vocalsPath && (
+                  <>
+                    <div className="field-label" style={{ margin: 0 }}>Giọng nói</div>
+                    <audio controls src={api.mediaUrl(sepResult.vocalsPath)} style={{ width: '100%', height: 34 }} />
+                    <div className="muted" style={{ fontSize: 11, wordBreak: 'break-all' }}>{sepResult.vocalsPath}</div>
+                  </>
+                )}
+              </div>
+            )}
+            {sepResult && sepResult.notes.length > 0 && (
+              <ul className="muted" style={{ fontSize: 11, margin: 0, paddingLeft: 16 }}>
+                {sepResult.notes.map((n) => <li key={n}>{n}</li>)}
+              </ul>
+            )}
+          </div>
         </div>
 
         {/* Right Output */}

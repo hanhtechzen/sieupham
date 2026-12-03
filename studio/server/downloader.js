@@ -2,11 +2,113 @@ const { spawn, execFile } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { loadSettings, ensureDir } = require('./config');
+const { loadSettings, ensureDir, DATA_DIR } = require('./config');
+const { createJobStore, onShutdown, INTERRUPTED_NOTE } = require('./jobstore');
 
 const jobs = new Map();
 const binaryCache = new Map();
 const MAX_CONCURRENT_DOWNLOADS = 3;
+const MAX_AUTO_RETRIES = 2;
+// yt-dlp download archive: every finished video id is appended, so re-queuing it is skipped.
+const ARCHIVE_FILE = path.join(DATA_DIR, 'download-archive.txt');
+const DEFAULT_SUB_LANGS = 'vi,en,zh-Hans,zh-Hant';
+const MEDIA_EXT_RE = /^\.(mp4|mkv|webm|mov|flv|m4a|mp3|wav|opus|ogg)$/i;
+
+const store = createJobStore('downloads', {
+  serialize: (job) => ({
+    id: job.id,
+    url: job.url,
+    mode: job.mode,
+    quality: job.quality,
+    formatId: job.formatId,
+    subfolder: job.subfolder,
+    prefix: job.prefix,
+    writeSubs: Boolean(job.writeSubs),
+    subLangs: job.subLangs || '',
+    subsSkipped: Boolean(job.subsSkipped),
+    force: Boolean(job.force),
+    forceOverwriteDone: Boolean(job.forceOverwriteDone),
+    note: job.note || '',
+    status: job.status,
+    progress: job.progress,
+    speed: job.speed,
+    eta: job.eta,
+    filename: job.filename,
+    outputPath: job.outputPath,
+    logs: job.logs.slice(-100),
+    error: job.error,
+    attempts: job.attempts || 0,
+    createdAt: job.createdAt,
+    finishedAt: job.finishedAt || null,
+  }),
+});
+const persist = () => store.save(() => jobs.values());
+
+function restorePersistedJobs() {
+  for (const rec of store.load()) {
+    if (!rec || !rec.id || jobs.has(rec.id)) continue;
+    const job = {
+      ...rec,
+      logs: Array.isArray(rec.logs) ? rec.logs : [],
+      listeners: new Set(),
+      process: null,
+      retryAt: 0,
+    };
+    if (job.status === 'running' || job.status === 'queued') {
+      if (job.status === 'running') job.logs.push(INTERRUPTED_NOTE);
+      job.status = 'queued';
+      job.speed = '';
+      job.eta = '';
+    }
+    jobs.set(job.id, job);
+  }
+  setImmediate(pumpDownloadQueue);
+}
+
+onShutdown(() => {
+  for (const job of jobs.values()) {
+    if (job.status === 'running' && job.process) {
+      try { job.process.kill(); } catch { /* ignore */ }
+    }
+  }
+});
+
+function sanitizeSubLangs(raw) {
+  const clean = String(raw || '')
+    .split(/[,;\s]+/)
+    .map((l) => l.trim())
+    .filter((l) => /^[\w.*-]{1,20}$/.test(l))
+    .join(',');
+  return clean || DEFAULT_SUB_LANGS;
+}
+
+function buildSubtitleArgs(job) {
+  return ['--write-subs', '--write-auto-subs', '--sub-langs', sanitizeSubLangs(job.subLangs), '--convert-subs', 'srt'];
+}
+
+/** .srt files yt-dlp wrote next to a downloaded media file ("<base>.<lang>.srt"). */
+function findSidecarSubtitles(mediaPath) {
+  if (!mediaPath) return [];
+  const dir = path.dirname(mediaPath);
+  const base = path.basename(mediaPath).replace(/\.[^.]+$/, '');
+  try {
+    return fs
+      .readdirSync(dir)
+      .filter((f) => f.startsWith(`${base}.`) && /\.srt$/i.test(f))
+      .map((f) => path.join(dir, f));
+  } catch {
+    return [];
+  }
+}
+
+function subtitleNote(job) {
+  if (!job.writeSubs) return '';
+  if (job.subsSkipped) return 'Đã tải video nhưng không tải được phụ đề (nguồn báo lỗi) — video được tải không kèm phụ đề.';
+  const subs = findSidecarSubtitles(job.outputPath);
+  if (subs.length === 0) return `Video không có phụ đề cho ngôn ngữ đã chọn (${sanitizeSubLangs(job.subLangs)}).`;
+  const langs = subs.map((f) => path.basename(f).replace(/\.srt$/i, '').split('.').pop());
+  return `Đã lưu ${subs.length} phụ đề SRT cạnh video (${langs.join(', ')}).`;
+}
 
 function checkBinary(binPath, args = ['--version']) {
   const key = `${binPath}|${args.join(' ')}`;
@@ -85,6 +187,7 @@ function probeUrl(url) {
 }
 
 function emitJob(job) {
+  persist();
   const payload = serializeJob(job);
   for (const res of job.listeners) {
     try {
@@ -106,16 +209,55 @@ function closeListeners(job) {
   job.listeners.clear();
 }
 
+let retryTimer = null;
 function pumpDownloadQueue() {
   const running = Array.from(jobs.values()).filter((j) => j.status === 'running').length;
   if (running >= MAX_CONCURRENT_DOWNLOADS) return;
-  const queued = Array.from(jobs.values())
-    .filter((j) => j.status === 'queued')
+  const now = Date.now();
+  const waiting = Array.from(jobs.values()).filter((j) => j.status === 'queued');
+  const ready = waiting
+    .filter((j) => !j.retryAt || j.retryAt <= now)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 
-  for (const job of queued.slice(0, MAX_CONCURRENT_DOWNLOADS - running)) {
+  for (const job of ready.slice(0, MAX_CONCURRENT_DOWNLOADS - running)) {
+    // Mark synchronously so a re-entrant pump (e.g. from emitJob callbacks) cannot start it twice.
+    job.status = 'running';
+    job.retryAt = 0;
     spawnDownloadJob(job);
   }
+
+  // Wake up again when the earliest back-off expires.
+  const nextRetry = waiting.filter((j) => j.retryAt && j.retryAt > now).map((j) => j.retryAt).sort((a, b) => a - b)[0];
+  if (nextRetry && !retryTimer) {
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      pumpDownloadQueue();
+    }, Math.max(200, nextRetry - now));
+  }
+}
+
+/** Ends a job with an error, or re-queues it with back-off while auto-retries remain. */
+function failJob(job, message) {
+  job.process = null;
+  if (job.status === 'cancelled') return;
+  job.attempts = (job.attempts || 0) + 1;
+  if (job.attempts <= MAX_AUTO_RETRIES) {
+    const delaySec = 5 * job.attempts;
+    job.status = 'queued';
+    job.retryAt = Date.now() + delaySec * 1000;
+    job.error = null;
+    job.speed = '';
+    job.eta = '';
+    job.logs.push(`[Thử lại] Lỗi: ${message} — tự thử lại lần ${job.attempts}/${MAX_AUTO_RETRIES} sau ${delaySec}s.`);
+    emitJob(job);
+  } else {
+    job.status = 'error';
+    job.error = message;
+    job.finishedAt = new Date().toISOString();
+    emitJob(job);
+    closeListeners(job);
+  }
+  pumpDownloadQueue();
 }
 
 async function runBilibiliDirectDownload(job, settings, targetDir, filePrefix) {
@@ -162,35 +304,62 @@ async function runBilibiliDirectDownload(job, settings, targetDir, filePrefix) {
   job.filename = path.basename(mp4Path);
   emitJob(job);
 
+  // No duplicates: the finished file is already on disk (and the operator did not force a re-download).
+  const finalExisting = job.mode === 'audio' ? mp4Path.replace(/\.mp4$/i, '.mp3') : mp4Path;
+  if (!job.force && fs.existsSync(finalExisting) && fs.statSync(finalExisting).size > 0) {
+    job.outputPath = finalExisting;
+    job.filename = path.basename(finalExisting);
+    if (job.writeSubs && findSidecarSubtitles(finalExisting).length === 0) {
+      await runSubtitlePass(job, settings, finalExisting);
+    }
+    finishJobDone(job, 'Tệp đã có sẵn trong thư mục tải — bỏ qua, không tải lại. Bật "Tải lại dù đã có" để buộc tải.');
+    return true;
+  }
+
   const ac = new AbortController();
   job.process = { kill: () => ac.abort() };
 
   let downloaded = false;
   let lastErr = '';
   for (const streamUrl of candidates) {
+    let ws = null;
     try {
-      const resp = await fetch(streamUrl, { headers, signal: ac.signal });
+      // Resume a partial file left by a previous attempt / app restart (HTTP Range).
+      const existing = fs.existsSync(tmpPath) ? fs.statSync(tmpPath).size : 0;
+      const reqHeaders = existing > 0 ? { ...headers, Range: `bytes=${existing}-` } : headers;
+      const resp = await fetch(streamUrl, { headers: reqHeaders, signal: ac.signal });
+      if (resp.status === 416 && existing > 0) {
+        // Range not satisfiable: the partial file is already complete.
+        fs.renameSync(tmpPath, mp4Path);
+        downloaded = true;
+        break;
+      }
       if (!resp.ok || !resp.body) {
         lastErr = `HTTP ${resp.status}`;
         continue;
       }
-      const total = Number(resp.headers.get('content-length') || durl?.size || 0);
-      const ws = fs.createWriteStream(tmpPath);
+      const resumed = resp.status === 206 && existing > 0;
+      if (resumed) job.logs.push(`[BiliBili-Direct] Tải tiếp từ ${(existing / 1048576).toFixed(1)} MB đã có.`);
+      const contentLen = Number(resp.headers.get('content-length') || 0);
+      const total = resumed ? existing + contentLen : Number(contentLen || durl?.size || 0);
+      ws = fs.createWriteStream(tmpPath, { flags: resumed ? 'a' : 'w' });
       const reader = resp.body.getReader();
-      let received = 0;
+      let received = resumed ? existing : 0;
       const t0 = Date.now();
       let lastEmit = 0;
 
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        ws.write(Buffer.from(value));
+        if (!ws.write(Buffer.from(value))) {
+          await new Promise((r) => ws.once('drain', r));
+        }
         received += value.byteLength;
         const now = Date.now();
         if (now - lastEmit > 250) {
           lastEmit = now;
           const elapsed = Math.max(0.2, (now - t0) / 1000);
-          const bps = received / elapsed;
+          const bps = (received - (resumed ? existing : 0)) / elapsed;
           job.speed = `${(bps / 1048576).toFixed(2)} MiB/s`;
           if (total > 0) {
             job.progress = Math.min(99, Number(((received / total) * 100).toFixed(1)));
@@ -201,16 +370,24 @@ async function runBilibiliDirectDownload(job, settings, targetDir, filePrefix) {
         }
       }
       await new Promise((resolve, reject) => {
-        ws.end(() => resolve());
         ws.on('error', reject);
+        ws.end(() => resolve());
       });
+      ws = null;
       if (fs.existsSync(mp4Path)) fs.unlinkSync(mp4Path);
       fs.renameSync(tmpPath, mp4Path);
       downloaded = true;
       break;
     } catch (e) {
-      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch { /* ignore */ }
-      if (job.status === 'cancelled') return true;
+      if (ws) {
+        await new Promise((r) => ws.end(r)).catch(() => {});
+        ws = null;
+      }
+      // Keep the .part file on network errors so the next attempt resumes; drop it on cancel.
+      if (job.status === 'cancelled') {
+        try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+        return true;
+      }
       lastErr = e.message;
     }
   }
@@ -234,15 +411,62 @@ async function runBilibiliDirectDownload(job, settings, targetDir, filePrefix) {
     job.filename = path.basename(mp3Path);
   }
 
+  job.logs.push(`[BiliBili-Direct] Đã tải xong: ${job.filename}`);
+  if (job.writeSubs) {
+    // The direct MP4 stream has no subtitles: fetch them with a yt-dlp "--skip-download" pass.
+    job.process = null;
+    await runSubtitlePass(job, settings, job.outputPath);
+  }
+  finishJobDone(job, subtitleNote(job));
+  return true;
+}
+
+function finishJobDone(job, note = '') {
   job.status = 'done';
   job.progress = 100;
   job.eta = '00:00';
-  job.logs.push(`[BiliBili-Direct] Đã tải xong: ${job.filename}`);
+  job.speed = '';
+  job.error = null;
+  job.note = note || '';
+  job.finishedAt = new Date().toISOString();
   job.process = null;
+  if (note) job.logs.push(`[Ghi chú] ${note}`);
   emitJob(job);
   closeListeners(job);
   pumpDownloadQueue();
-  return true;
+}
+
+/** Subtitle-only yt-dlp run that names the .srt files after an already downloaded media file. Never throws. */
+function runSubtitlePass(job, settings, mediaPath) {
+  return new Promise((resolve) => {
+    const base = mediaPath.replace(/\.[^.\\/]+$/, '');
+    const args = [...buildCommonYtDlpArgs(settings), '--skip-download', ...buildSubtitleArgs(job), '-o', `${base}.%(ext)s`];
+    if (settings.ffmpegPath && settings.ffmpegPath !== 'ffmpeg') args.push('--ffmpeg-location', settings.ffmpegPath);
+    if (job.url.includes('bilibili.com') || job.url.includes('b23.tv')) {
+      args.push('--add-header', 'Referer:https://www.bilibili.com/');
+    }
+    args.push(job.url);
+    job.logs.push('[Phụ đề] Đang tải phụ đề bằng yt-dlp...');
+    emitJob(job);
+    let handle = null;
+    const child = execFile(settings.ytDlpPath, args, { timeout: 120000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, _stdout, stderr) => {
+      if (job.process === handle) job.process = null;
+      if (err) {
+        job.subsSkipped = true;
+        job.logs.push(`[Phụ đề] Không tải được phụ đề: ${String(stderr || err.message).trim().split(/\r?\n/).pop()}`);
+      }
+      resolve();
+    });
+    handle = { kill: () => child.kill() };
+    job.process = handle;
+  });
+}
+
+/** Best-effort lookup of a file already downloaded for a yt-dlp "[id]" (used when the archive skips a video). */
+function findFileByVideoId(id) {
+  if (!id) return null;
+  const needle = `[${id}]`;
+  return listDownloadedFiles().find((f) => f.name.includes(needle) && MEDIA_EXT_RE.test(f.ext)) || null;
 }
 
 function spawnDownloadJob(job) {
@@ -272,7 +496,8 @@ function spawnDownloadJob(job) {
   spawnYtDlpProcess(job, settings, targetDir, filePrefix);
 }
 
-function spawnYtDlpProcess(job, settings, targetDir, filePrefix) {
+/** Full yt-dlp argument list for a download job (pure: exported for tests). */
+function buildYtDlpDownloadArgs(job, settings, targetDir, filePrefix) {
   const outputTemplate = path.join(targetDir, `${filePrefix}%(title).100s [%(id)s].%(ext)s`);
 
   const args = [
@@ -280,9 +505,24 @@ function spawnYtDlpProcess(job, settings, targetDir, filePrefix) {
     '--newline',
     '--no-colors',
     '--progress',
+    // Resume explicitly: keep .part files between attempts / app restarts and continue them.
+    '--continue',
+    '--part',
     '-o',
     outputTemplate,
   ];
+
+  if (job.force) {
+    // Operator asked to re-download: ignore the archive; only the first attempt overwrites,
+    // automatic retries resume the .part file again.
+    if (!job.attempts && !job.forceOverwriteDone) args.push('--force-overwrites');
+  } else {
+    args.push('--download-archive', ARCHIVE_FILE);
+  }
+
+  if (job.writeSubs && !job.subsSkipped) {
+    args.push(...buildSubtitleArgs(job));
+  }
 
   if (settings.ffmpegPath && settings.ffmpegPath !== 'ffmpeg') {
     args.push('--ffmpeg-location', settings.ffmpegPath);
@@ -310,6 +550,14 @@ function spawnYtDlpProcess(job, settings, targetDir, filePrefix) {
   }
 
   args.push(job.url);
+  return args;
+}
+
+function spawnYtDlpProcess(job, settings, targetDir, filePrefix) {
+  if (!job.force) ensureDir(path.dirname(ARCHIVE_FILE));
+  const args = buildYtDlpDownloadArgs(job, settings, targetDir, filePrefix);
+  // Overwrite only once: a later manual retry of a forced job resumes its .part file.
+  if (job.force) job.forceOverwriteDone = true;
 
   job.status = 'running';
   job.error = null;
@@ -317,12 +565,27 @@ function spawnYtDlpProcess(job, settings, targetDir, filePrefix) {
 
   const child = spawn(settings.ytDlpPath, args, { windowsHide: true });
   job.process = child;
+  let archivedSkip = false;
+  let archivedId = '';
+  const errorLines = [];
 
   const handleLine = (line) => {
     const clean = line.trim();
     if (!clean) return;
     job.logs.push(clean);
     if (job.logs.length > 100) job.logs.shift();
+    if (/^ERROR:/i.test(clean)) errorLines.push(clean);
+
+    const archived = parseArchiveSkipLine(clean);
+    if (archived) {
+      archivedSkip = true;
+      if (archived.id) archivedId = archived.id;
+    }
+    const alreadyMatch = clean.match(/^\[download\]\s+(.+?) has already been downloaded/);
+    if (alreadyMatch) {
+      job.outputPath = alreadyMatch[1].trim();
+      job.filename = path.basename(job.outputPath);
+    }
 
     const pctMatch = clean.match(/\[download\]\s+(\d+(?:\.\d+)?)%(?:\s+of\s+\S+)?(?:\s+at\s+(\S+))?(?:\s+ETA\s+(\S+))?/);
     if (pctMatch) {
@@ -356,32 +619,51 @@ function spawnYtDlpProcess(job, settings, targetDir, filePrefix) {
     lines.forEach(handleLine);
   });
 
+  let settled = false;
   child.on('error', (err) => {
-    job.status = 'error';
-    job.error = err.message;
-    job.process = null;
-    emitJob(job);
-    closeListeners(job);
-    pumpDownloadQueue();
+    if (settled) return;
+    settled = true;
+    failJob(job, err.message);
   });
 
   child.on('close', (code) => {
-    if (code === 0) {
-      job.status = 'done';
-      job.progress = 100;
-      job.eta = '00:00';
-    } else if (job.status !== 'cancelled') {
-      job.status = 'error';
-      job.error = job.logs[job.logs.length - 1] || `yt-dlp exited with code ${code}`;
+    if (settled) return;
+    settled = true;
+    if (job.status === 'cancelled') {
+      job.process = null;
+      return;
     }
-    job.process = null;
-    emitJob(job);
-    closeListeners(job);
-    pumpDownloadQueue();
+    if (code === 0) {
+      if (archivedSkip) {
+        const kept = job.outputPath && fs.existsSync(job.outputPath) ? { path: job.outputPath } : null;
+        const existing = kept || findFileByVideoId(archivedId) || findFileByVideoId(videoKeyFromUrl(job.url)?.id);
+        if (existing) {
+          job.outputPath = existing.path;
+          job.filename = path.basename(existing.path);
+        }
+        finishJobDone(
+          job,
+          `Video đã có trong lịch sử tải (download archive) nên được bỏ qua${existing ? '' : ' — tệp cũ có thể đã bị xoá/di chuyển'}. Bật "Tải lại dù đã có" để buộc tải lại.`
+        );
+        return;
+      }
+      finishJobDone(job, subtitleNote(job));
+    } else if (job.writeSubs && !job.subsSkipped && errorLines.length > 0 && errorLines.every((l) => /subtitle/i.test(l))) {
+      // Subtitles are optional: re-run the same job without them instead of failing the download.
+      job.process = null;
+      job.subsSkipped = true;
+      job.status = 'queued';
+      job.retryAt = 0;
+      job.logs.push(`[Phụ đề] ${errorLines[errorLines.length - 1]} — tải lại video không kèm phụ đề.`);
+      emitJob(job);
+      pumpDownloadQueue();
+    } else {
+      failJob(job, errorLines[errorLines.length - 1] || job.logs[job.logs.length - 1] || `yt-dlp exited with code ${code}`);
+    }
   });
 }
 
-function startDownload({ url, mode = 'video', quality = 'best', formatId = '', subfolder = '', prefix = '' }) {
+function startDownload({ url, mode = 'video', quality = 'best', formatId = '', subfolder = '', prefix = '', writeSubs = false, subLangs = '', force = false }) {
   // Auto-fix misrouted BiliBili BV IDs if ever wrapped in a YouTube URL
   let cleanUrl = String(url || '').trim();
   const badBili = cleanUrl.match(/youtube\.com\/watch\?v=(BV[0-9A-Za-z]+)/i);
@@ -396,7 +678,15 @@ function startDownload({ url, mode = 'video', quality = 'best', formatId = '', s
     formatId,
     subfolder,
     prefix,
+    writeSubs: Boolean(writeSubs),
+    subLangs: String(subLangs || ''),
+    subsSkipped: false,
+    force: Boolean(force),
+    note: '',
     status: 'queued',
+    attempts: 0,
+    retryAt: 0,
+    finishedAt: null,
     progress: 0,
     speed: '',
     eta: '',
@@ -409,8 +699,37 @@ function startDownload({ url, mode = 'video', quality = 'best', formatId = '', s
     process: null,
   };
   jobs.set(jobId, job);
+  persist();
   pumpDownloadQueue();
   return serializeJob(job);
+}
+
+/** Manually re-run a failed / cancelled download (keeps partial files so it resumes). */
+function retryJob(jobId) {
+  const job = jobs.get(jobId);
+  if (!job) return null;
+  if (job.status === 'running' || job.status === 'queued') return serializeJob(job);
+  job.status = 'queued';
+  job.attempts = 0;
+  job.retryAt = 0;
+  job.error = null;
+  job.finishedAt = null;
+  job.progress = 0;
+  job.note = '';
+  job.logs.push('[Thử lại] Operator yêu cầu chạy lại.');
+  emitJob(job);
+  pumpDownloadQueue();
+  return serializeJob(job);
+}
+
+/** Remove a finished job from the queue history (does not delete the downloaded file). */
+function removeJob(jobId) {
+  const job = jobs.get(jobId);
+  if (!job) return false;
+  if (job.status === 'running' || job.status === 'queued') cancelJob(jobId);
+  jobs.delete(jobId);
+  persist();
+  return true;
 }
 
 function waitForDownloadJob(jobId, timeoutMs = 600000) {
@@ -437,6 +756,7 @@ function cancelJob(jobId) {
   const job = jobs.get(jobId);
   if (!job) return false;
   job.status = 'cancelled';
+  job.finishedAt = new Date().toISOString();
   if (job.process) {
     try { job.process.kill(); } catch { /* ignore */ }
     job.process = null;
@@ -460,7 +780,16 @@ function serializeJob(job) {
     filename: job.filename,
     outputPath: job.outputPath,
     error: job.error,
+    attempts: job.attempts || 0,
+    maxAttempts: MAX_AUTO_RETRIES,
+    retryAt: job.status === 'queued' && job.retryAt ? new Date(job.retryAt).toISOString() : null,
+    writeSubs: Boolean(job.writeSubs),
+    subLangs: job.subLangs || '',
+    force: Boolean(job.force),
+    note: job.note || '',
+    subfolder: job.subfolder || '',
     createdAt: job.createdAt,
+    finishedAt: job.finishedAt || null,
     logs: job.logs.slice(-20),
   };
 }
@@ -487,7 +816,7 @@ function listDownloadedFiles() {
       return;
     }
     for (const e of entries) {
-      if (e.name === 'exports' || e.name === 'manga') continue;
+      if (e.name === 'exports' || e.name === 'manga' || e.name === 'manga_exports') continue;
       const fullPath = path.join(dir, e.name);
       if (e.isDirectory()) {
         walk(fullPath, prefix ? `${prefix}/${e.name}` : e.name);
@@ -798,7 +1127,209 @@ async function getPlaylistEpisodes(url) {
   });
 }
 
+// ---------- DUPLICATE DETECTION (history + library + yt-dlp archive) ----------
+
+/** "[youtube] abc: has already been recorded in the archive" / "[download] Title has already been recorded in the archive" */
+function parseArchiveSkipLine(line) {
+  const clean = String(line || '').trim();
+  if (!/has already been recorded in (the )?archive/i.test(clean)) return null;
+  const idMatch = clean.match(/^\[(?!download\])[\w:.-]+\]\s+([\w-]+):\s+has already been recorded/i);
+  return { id: idMatch ? idMatch[1] : '' };
+}
+
+/** Extractor + id as yt-dlp would record them in the archive (best effort, common sites only). */
+function videoKeyFromUrl(rawUrl) {
+  const url = String(rawUrl || '').trim();
+  let m = url.match(/(?:youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|embed\/|live\/)|youtu\.be\/)([\w-]{11})/i);
+  if (m) return { extractor: 'youtube', id: m[1] };
+  m = url.match(/bilibili\.com\/video\/(BV[0-9A-Za-z]{10})/i);
+  if (m) {
+    const p = url.match(/[?&]p=(\d+)/i);
+    return { extractor: 'bilibili', id: p && Number(p[1]) > 1 ? `${m[1]}_p${p[1]}` : m[1], altIds: [`${m[1]}_p${p ? p[1] : 1}`] };
+  }
+  m = url.match(/dailymotion\.com\/video\/([a-z0-9]+)/i) || url.match(/dai\.ly\/([a-z0-9]+)/i);
+  if (m) return { extractor: 'dailymotion', id: m[1] };
+  m = url.match(/tiktok\.com\/.*\/video\/(\d+)/i);
+  if (m) return { extractor: 'tiktok', id: m[1] };
+  m = url.match(/douyin\.com\/video\/(\d+)/i);
+  if (m) return { extractor: 'douyin', id: m[1] };
+  return null;
+}
+
+const TRACKING_PARAMS = /^(utm_\w+|si|feature|spm_id_from|vd_source|from|share_\w+|is_from_webapp|sender_device)$/i;
+function normalizeUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    for (const key of Array.from(u.searchParams.keys())) {
+      if (TRACKING_PARAMS.test(key)) u.searchParams.delete(key);
+    }
+    u.hash = '';
+    return `${u.hostname.replace(/^(www|m)\./i, '').toLowerCase()}${u.pathname.replace(/\/+$/, '')}${u.search}`;
+  } catch {
+    return String(rawUrl || '').trim().toLowerCase();
+  }
+}
+
+function readArchiveEntries() {
+  try {
+    return new Set(
+      fs
+        .readFileSync(ARCHIVE_FILE, 'utf8')
+        .split(/\r?\n/)
+        .map((l) => l.trim().toLowerCase())
+        .filter(Boolean)
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+/**
+ * Has this URL already been downloaded? Looks at finished queue history, files in the download
+ * folder named "...[id].ext" and the yt-dlp download archive.
+ * Returns { exists, key, matches: [{ type: 'history'|'file'|'archive', label, path?, jobId? }] }.
+ */
+function findExistingDownloads(rawUrl) {
+  const url = String(rawUrl || '').trim();
+  const key = videoKeyFromUrl(url);
+  const norm = normalizeUrl(url);
+  const matches = [];
+
+  for (const job of jobs.values()) {
+    if (job.status !== 'done') continue;
+    const jobKey = videoKeyFromUrl(job.url);
+    const same = key && jobKey ? jobKey.extractor === key.extractor && jobKey.id === key.id : normalizeUrl(job.url) === norm;
+    if (same) {
+      matches.push({
+        type: 'history',
+        label: `Đã tải lúc ${new Date(job.finishedAt || job.createdAt).toLocaleString('vi-VN')}${job.filename ? ` — ${job.filename}` : ''}`,
+        path: job.outputPath || '',
+        jobId: job.id,
+      });
+    }
+  }
+
+  if (key) {
+    const ids = [key.id, ...(key.altIds || [])];
+    for (const f of listDownloadedFiles()) {
+      if (MEDIA_EXT_RE.test(f.ext) && ids.some((id) => f.name.includes(`[${id}]`))) {
+        matches.push({ type: 'file', label: `Có trong kho: ${f.name}`, path: f.path });
+      }
+    }
+    const archive = readArchiveEntries();
+    if (ids.some((id) => archive.has(`${key.extractor} ${id}`.toLowerCase()))) {
+      matches.push({ type: 'archive', label: 'yt-dlp đã ghi nhận video này trong download archive (sẽ tự bỏ qua nếu không bật "Tải lại").' });
+    }
+  }
+  return { exists: matches.length > 0, key, matches };
+}
+
+// ---------- yt-dlp VERSION / SELF-UPDATE ----------
+
+function runCapture(bin, args, timeout = 30000) {
+  return new Promise((resolve) => {
+    execFile(bin, args, { timeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+      resolve({ ok: !err, code: err ? (typeof err.code === 'number' ? err.code : -1) : 0, stdout: String(stdout || ''), stderr: String(stderr || ''), error: err ? err.message : null });
+    });
+  });
+}
+
+async function resolveBinaryPath(bin) {
+  if (path.isAbsolute(bin)) return fs.existsSync(bin) ? bin : '';
+  const finder = process.platform === 'win32' ? 'where' : 'which';
+  const r = await runCapture(finder, [bin], 10000);
+  return r.ok ? r.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)[0] || '' : '';
+}
+
+/** standalone (self-updating exe/zipapp) | pip | package-manager | unknown */
+function classifyYtDlpInstall(resolvedPath) {
+  const p = String(resolvedPath || '').toLowerCase().replace(/\//g, '\\');
+  if (!p) return 'unknown';
+  if (/\\(winget|scoop|chocolatey)\\/.test(p) || /^\\usr\\(local\\)?bin\\|^\\opt\\homebrew\\/.test(p)) return 'package-manager';
+  if (/\\scripts\\yt-dlp(\.exe)?$/.test(p) || p.includes('site-packages') || /\\python\d*\\/.test(p) || /\.local\\bin\\/.test(p)) return 'pip';
+  return 'standalone';
+}
+
+async function getYtDlpInfo() {
+  const settings = loadSettings();
+  const resolved = await resolveBinaryPath(settings.ytDlpPath);
+  const r = await runCapture(settings.ytDlpPath, ['--version'], 20000);
+  return {
+    available: r.ok,
+    version: r.ok ? r.stdout.split(/\r?\n/)[0].trim() : null,
+    path: resolved || settings.ytDlpPath,
+    kind: classifyYtDlpInstall(resolved),
+    error: r.ok ? null : r.error,
+  };
+}
+
+function updateHint(kind, text) {
+  if (/pip|pypi/i.test(text) || kind === 'pip') {
+    return 'yt-dlp được cài bằng pip — hãy cập nhật bằng lệnh: python -m pip install -U "yt-dlp[default]"';
+  }
+  if (/package manager/i.test(text) || kind === 'package-manager') {
+    return 'yt-dlp được cài qua trình quản lý gói — cập nhật bằng: winget upgrade yt-dlp.yt-dlp (hoặc scoop update yt-dlp / choco upgrade yt-dlp).';
+  }
+  if (/permission|access is denied|administrator|unable to write/i.test(text)) {
+    return 'Không có quyền ghi đè tệp yt-dlp. Chạy app với quyền Administrator hoặc chép yt-dlp.exe vào thư mục .tools của app.';
+  }
+  return '';
+}
+
+let ytDlpUpdating = false;
+/** Runs "yt-dlp -U" (works for the standalone exe); explains how to update pip / package-manager installs. */
+async function updateYtDlp() {
+  const busy = (msg) => Object.assign(new Error(msg), { statusCode: 409 });
+  if (ytDlpUpdating) throw busy('Đang cập nhật yt-dlp, vui lòng đợi.');
+  const running = Array.from(jobs.values()).filter((j) => j.status === 'running').length;
+  if (running > 0) throw busy(`Đang có ${running} tác vụ tải chạy — đợi tải xong (hoặc huỷ) rồi cập nhật yt-dlp để tránh lỗi ghi đè tệp đang dùng.`);
+  ytDlpUpdating = true;
+  try {
+    const settings = loadSettings();
+    const before = await getYtDlpInfo();
+    if (!before.available) throw new Error(`Không chạy được yt-dlp (${before.error || settings.ytDlpPath}).`);
+    const r = await runCapture(settings.ytDlpPath, ['-U'], 180000);
+    const log = `${r.stdout}\n${r.stderr}`.trim();
+    for (const key of Array.from(binaryCache.keys())) {
+      if (key.startsWith(`${settings.ytDlpPath}|`)) binaryCache.delete(key);
+    }
+    const after = await getYtDlpInfo();
+    const updated = /Updated yt-dlp to/i.test(log) || (after.version && before.version && after.version !== before.version);
+    const upToDate = !updated && /is up to date/i.test(log);
+    const hint = updated || upToDate ? '' : updateHint(before.kind, log);
+    let message;
+    if (updated) message = `Đã cập nhật yt-dlp ${before.version} → ${after.version}.`;
+    else if (upToDate) message = `yt-dlp đã là bản mới nhất (${after.version}).`;
+    else message = hint || `Không cập nhật được yt-dlp (mã thoát ${r.code}).`;
+    return {
+      ok: Boolean(updated || upToDate),
+      updated: Boolean(updated),
+      upToDate,
+      kind: before.kind,
+      path: before.path,
+      oldVersion: before.version,
+      newVersion: after.version,
+      message,
+      hint,
+      log: log.split(/\r?\n/).slice(-40).join('\n'),
+    };
+  } finally {
+    ytDlpUpdating = false;
+  }
+}
+
+restorePersistedJobs();
+
 module.exports = {
+  buildYtDlpDownloadArgs,
+  parseArchiveSkipLine,
+  videoKeyFromUrl,
+  normalizeUrl,
+  findExistingDownloads,
+  getYtDlpInfo,
+  updateYtDlp,
+  classifyYtDlpInstall,
+  ARCHIVE_FILE,
   checkBinary,
   probeUrl,
   searchVideos,
@@ -806,6 +1337,8 @@ module.exports = {
   startDownload,
   waitForDownloadJob,
   cancelJob,
+  retryJob,
+  removeJob,
   listJobs,
   getJob,
   serializeJob,

@@ -1,10 +1,11 @@
 const express = require('express');
 const cors = require('cors');
+const { localOnlyGuard, corsOptions, validateExecutableSettings, isServableMediaPath } = require('./security');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
-const { loadSettings, saveSettings, DATA_DIR, ensureDir } = require('./config');
+const { loadSettings, saveSettings, publicSettings, mergeIncomingSettings, DATA_DIR, ensureDir } = require('./config');
 const { getSystemStats, getStorageSummary, runStorageCleanup } = require('./system');
 const { listProviders, generateText, freeGoogleTranslate } = require('./ai');
 const { execFile } = require('child_process');
@@ -44,6 +45,7 @@ const {
   listExports,
   listBuiltInSfx,
   listLibraryAssets,
+  getExportsDir,
 } = require('./editor');
 const {
   VOICE_CATALOG,
@@ -81,7 +83,9 @@ const {
 const app = express();
 const PORT = Number(process.env.PORT || 3847);
 
-app.use(cors());
+// Only the studio UI may call this API (see server/security.js).
+app.use(localOnlyGuard({ port: PORT }));
+app.use(cors(corsOptions({ port: PORT })));
 app.use(express.json({ limit: '40mb' }));
 
 // Health, binaries & local AI capabilities
@@ -129,7 +133,9 @@ app.get('/api/image-proxy', async (req, res) => {
       : rawUrl.includes('mangadex')
         ? 'https://mangadex.org/'
         : undefined;
-    const headers = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0' };
+    // MangaDex rejects spoofed browser user-agents (302 -> 403) but serves honest client UAs.
+    const ua = rawUrl.includes('mangadex') ? 'N3ONStudio/2.0' : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0';
+    const headers = { 'User-Agent': ua };
     if (referer) headers.Referer = referer;
     const upstream = await fetch(rawUrl, { headers });
     if (!upstream.ok) return res.status(upstream.status).end();
@@ -278,13 +284,18 @@ app.delete('/api/voices/:id', (req, res) => {
 });
 
 // Settings
+// Secrets are encrypted at rest (server/secure.js) and only ever sent to the UI masked.
 app.get('/api/settings', (_req, res) => {
-  res.json(loadSettings());
+  res.json(publicSettings(loadSettings()));
 });
 
 app.put('/api/settings', (req, res) => {
-  const updated = saveSettings(req.body || {});
-  res.json(updated);
+  try {
+    validateExecutableSettings(req.body || {});
+    res.json(publicSettings(saveSettings(mergeIncomingSettings(loadSettings(), req.body || {}))));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
 });
 
 // Content Downloader
@@ -309,9 +320,9 @@ app.post('/api/downloader/episodes', async (req, res) => {
 });
 
 app.post('/api/downloader/start', (req, res) => {
-  const { url, mode, quality, formatId, subfolder, prefix } = req.body || {};
+  const { url, mode, quality, formatId, subfolder, prefix, writeSubs, subLangs, force } = req.body || {};
   if (!url || typeof url !== 'string') return res.status(400).json({ error: 'Thiếu URL cần tải.' });
-  const job = startDownload({ url: url.trim(), mode, quality, formatId, subfolder, prefix });
+  const job = startDownload({ url: url.trim(), mode, quality, formatId, subfolder, prefix, writeSubs, subLangs, force });
   res.status(201).json(job);
 });
 
@@ -532,8 +543,10 @@ app.get('/api/editor/filmstrip', async (req, res) => {
 // Media streaming (Range support for <video>, <audio>, <img>)
 app.get('/api/media', (req, res) => {
   const target = String(req.query.path || '');
+  if (!isServableMediaPath(target)) return res.status(403).json({ error: 'Chỉ phát được tệp video / âm thanh / ảnh / phụ đề.' });
   if (!target || !fs.existsSync(target)) return res.status(404).end();
   const stat = fs.statSync(target);
+  if (!stat.isFile()) return res.status(404).end();
   const ext = path.extname(target).toLowerCase();
   const mimeMap = {
     '.mp4': 'video/mp4',
@@ -555,7 +568,11 @@ app.get('/api/media', (req, res) => {
   if (range) {
     const parts = range.replace(/bytes=/, '').split('-');
     const start = parseInt(parts[0], 10);
-    const end = parts[1] ? parseInt(parts[1], 10) : stat.size - 1;
+    const end = parts[1] ? Math.min(parseInt(parts[1], 10), stat.size - 1) : stat.size - 1;
+    if (!Number.isFinite(start) || start < 0 || start > end) {
+      res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+      return res.end();
+    }
     res.writeHead(206, {
       'Content-Range': `bytes ${start}-${end}/${stat.size}`,
       'Accept-Ranges': 'bytes',
@@ -724,6 +741,18 @@ app.post('/api/automation/pipeline', (req, res) => {
     res.status(400).json({ error: err.message });
   }
 });
+
+// Feature route modules: every server/routes/*.js exports (app) => void and registers its own endpoints.
+const routesDir = path.join(__dirname, 'routes');
+if (fs.existsSync(routesDir)) {
+  for (const file of fs.readdirSync(routesDir).filter((f) => f.endsWith('.js')).sort()) {
+    try {
+      require(path.join(routesDir, file))(app);
+    } catch (err) {
+      console.error(`[routes] Không nạp được ${file}: ${err.message}`);
+    }
+  }
+}
 
 // Ensure unknown /api/* routes always return JSON (never index.html)
 app.use('/api', (_req, res) => {

@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const secure = require('./secure');
 
 const DATA_DIR = process.env.STUDIO_DATA_DIR || path.join(__dirname, '..', 'data');
 const TOOLS_DIR = path.join(__dirname, '..', '.tools');
@@ -188,6 +189,49 @@ function normalizeSettings(raw) {
   return merged;
 }
 
+function readRawSettingsFile() {
+  if (!fs.existsSync(SETTINGS_FILE)) return {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Builds the on-disk form of `plain`: every secret encrypted. A secret that could not be
+ * decrypted on read (prevPlain '' while the file still holds ciphertext) and was not changed
+ * keeps its old ciphertext, so a transient DPAPI failure never wipes stored keys.
+ */
+function toDiskForm(plain, raw, prevPlain) {
+  const disk = JSON.parse(JSON.stringify(plain));
+  let warned = false;
+  for (const p of secure.secretPaths(plain)) {
+    const v = secure.getPath(plain, p);
+    const rawV = secure.getPath(raw, p);
+    if (v === '' && secure.isEncrypted(rawV) && secure.getPath(prevPlain, p) === '') {
+      secure.setPath(disk, p, rawV);
+      continue;
+    }
+    try {
+      secure.setPath(disk, p, secure.encryptValue(v));
+    } catch (err) {
+      if (!warned) console.warn(`[config] Lưu khoá API chưa mã hoá: ${err.message}`);
+      warned = true;
+    }
+  }
+  return disk;
+}
+
+function writeSettingsFile(diskObj) {
+  ensureDir(DATA_DIR);
+  const tmp = `${SETTINGS_FILE}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(diskObj, null, 2), 'utf8');
+  fs.renameSync(tmp, SETTINGS_FILE);
+}
+
+/** Returns settings with secrets DECRYPTED (server-side use only — never send this to the UI). */
 function loadSettings() {
   ensureDir(DATA_DIR);
   if (!fs.existsSync(SETTINGS_FILE)) {
@@ -197,7 +241,16 @@ function loadSettings() {
   }
   try {
     const raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
-    return normalizeSettings(raw);
+    const plain = secure.decryptSecrets(raw);
+    if (secure.hasPlaintextSecrets(raw)) {
+      // One-time transparent migration of legacy plaintext keys.
+      try {
+        writeSettingsFile(toDiskForm(plain, raw, plain));
+      } catch (err) {
+        console.warn(`[config] Không mã hoá được khoá API cũ: ${err.message}`);
+      }
+    }
+    return normalizeSettings(plain);
   } catch {
     return normalizeSettings({});
   }
@@ -205,23 +258,112 @@ function loadSettings() {
 
 function saveSettings(next) {
   ensureDir(DATA_DIR);
-  const prev = fs.existsSync(SETTINGS_FILE)
-    ? (() => {
-        try {
-          return JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
-        } catch {
-          return {};
-        }
-      })()
-    : {};
+  const raw = readRawSettingsFile();
+  const prev = secure.decryptSecrets(raw);
   const merged = normalizeSettings({
     ...prev,
     ...next,
     aiKeys: { ...(prev.aiKeys || {}), ...(next?.aiKeys || {}) },
   });
   ensureDir(merged.downloadDir);
-  fs.writeFileSync(SETTINGS_FILE, JSON.stringify(merged, null, 2), 'utf8');
+  writeSettingsFile(toDiskForm(merged, raw, prev));
   return merged;
+}
+
+// ---------- Secrets exposed to / received from the UI ----------
+
+// Legacy flat keys mirrored with aiKeys.<provider>.
+const LEGACY_SECRET_PAIRS = [
+  ['aiKeys.openai', 'openaiApiKey'],
+  ['aiKeys.gemini', 'geminiApiKey'],
+  ['aiKeys.elevenlabs', 'elevenLabsApiKey'],
+];
+
+function maskSecret(value) {
+  const v = String(value || '');
+  if (!v) return '';
+  return v.length >= 12 ? `••••${v.slice(-4)}` : '••••';
+}
+
+function isMaskedSecret(value) {
+  return typeof value === 'string' && value.includes('••••');
+}
+
+/**
+ * Settings safe to send to the UI: every secret is replaced by '' and described in
+ * `secretHints` (dotted path -> '••••abcd'); `secretStorage` says how the master key is protected.
+ */
+function publicSettings(settings) {
+  const out = JSON.parse(JSON.stringify(settings || {}));
+  const secretHints = {};
+  for (const p of secure.secretPaths(settings || {})) {
+    const v = secure.getPath(settings, p);
+    if (v) secretHints[p] = maskSecret(v);
+    secure.setPath(out, p, '');
+  }
+  const st = secure.secureStatus();
+  out.secretHints = secretHints;
+  out.secretStorage = { scheme: st.scheme, protected: st.protected, warning: st.warning };
+  return out;
+}
+
+/** Dotted secret paths whose incoming value is null (= explicit deletion). */
+function nullSecretPaths(obj, prefix = '', inContainer = false, out = []) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+  for (const [name, value] of Object.entries(obj)) {
+    const p = prefix ? `${prefix}.${name}` : name;
+    const secretName = inContainer || secure.SECRET_NAME_RE.test(name);
+    if (value === null && secretName) out.push(p);
+    else if (value && typeof value === 'object' && !Array.isArray(value)) nullSecretPaths(value, p, secretName, out);
+  }
+  return out;
+}
+
+/**
+ * Merges a settings form coming from the UI into the current (decrypted) settings.
+ * - Empty or masked ('••••abcd') secret values keep the stored key (saving the form never wipes keys).
+ * - A secret set to null, or listed in `clearSecrets: ['aiKeys.openai', ...]`, is deleted.
+ * - Any other non-empty string replaces the stored key.
+ * - UI-only fields (secretHints, secretStorage, clearSecrets) are dropped.
+ */
+function mergeIncomingSettings(prev, incoming) {
+  const body = { ...(incoming || {}) };
+  const clear = new Set(Array.isArray(body.clearSecrets) ? body.clearSecrets.map(String) : []);
+  delete body.secretHints;
+  delete body.secretStorage;
+  delete body.clearSecrets;
+  for (const p of nullSecretPaths(body)) clear.add(p);
+
+  const base = JSON.parse(JSON.stringify(prev || {}));
+  const next = {
+    ...base,
+    ...body,
+    aiKeys: { ...(base.aiKeys || {}), ...(body.aiKeys && typeof body.aiKeys === 'object' ? body.aiKeys : {}) },
+  };
+
+  const paths = new Set([...secure.secretPaths(base), ...secure.secretPaths(body), ...clear]);
+  for (const p of paths) {
+    const inc = secure.getPath(body, p);
+    if (clear.has(p)) {
+      secure.setPath(next, p, '');
+    } else if (typeof inc === 'string' && inc.trim() && !isMaskedSecret(inc)) {
+      secure.setPath(next, p, inc.trim());
+    } else {
+      const old = secure.getPath(base, p);
+      secure.setPath(next, p, typeof old === 'string' ? old : '');
+    }
+  }
+
+  // Keep aiKeys.<p> and the legacy flat field in sync, whichever side the user changed.
+  for (const [a, b] of LEGACY_SECRET_PAIRS) {
+    const va = secure.getPath(next, a) || '';
+    const vb = secure.getPath(next, b) || '';
+    const changedA = va !== (secure.getPath(base, a) || '');
+    const changedB = vb !== (secure.getPath(base, b) || '');
+    if (changedA) secure.setPath(next, b, va);
+    else if (changedB) secure.setPath(next, a, vb);
+  }
+  return next;
 }
 
 module.exports = {
@@ -230,5 +372,8 @@ module.exports = {
   ensureDir,
   loadSettings,
   saveSettings,
+  publicSettings,
+  mergeIncomingSettings,
+  maskSecret,
   detectLocalRuntimes,
 };

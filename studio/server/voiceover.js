@@ -6,6 +6,11 @@ const { MsEdgeTTS, OUTPUT_FORMAT } = require('msedge-tts');
 const { loadSettings, DATA_DIR, ensureDir } = require('./config');
 const { getExportsDir, probeMedia } = require('./editor');
 const { generateText, translateBatchLines, resolveKey, mapLangCode, listProviders } = require('./ai');
+const { createJobStore } = require('./jobstore');
+const { protectTerms, enforceTargets } = require('./glossary');
+const { recordUsage } = require('./usage');
+const { separateAudio, mixDubOverBackground } = require('./audio_separation');
+const { detectSpeakers, assignSpeakerVoices } = require('./diarize');
 
 const WORKER_SCRIPT = path.join(__dirname, 'workers', 'ai_worker.py');
 const VOICES_FILE = path.join(DATA_DIR, 'voices.json');
@@ -209,6 +214,7 @@ async function generateOpenAiTts(text, outputPath, voice = 'alloy', apiKey) {
     throw new Error(`OpenAI TTS lỗi (${res.status}): ${errText.slice(0, 200)}`);
   }
   fs.writeFileSync(outputPath, Buffer.from(await res.arrayBuffer()));
+  recordUsage({ provider: 'openai', model: 'tts-1', kind: 'tts', characters: text.length });
   return { path: outputPath, provider: `openai-tts:${cleanVoice}` };
 }
 
@@ -250,6 +256,7 @@ async function generateElevenLabsTts(text, outputPath, voiceId = '21m00Tcm4TlvDq
     throw new Error(`ElevenLabs lỗi (${res.status}): ${errText.slice(0, 200)}`);
   }
   fs.writeFileSync(outputPath, Buffer.from(await res.arrayBuffer()));
+  recordUsage({ provider: 'elevenlabs', model: 'eleven_multilingual_v2', kind: 'tts', characters: text.length });
   return { path: outputPath, provider: 'elevenlabs' };
 }
 
@@ -424,8 +431,10 @@ async function generateVoiceover({ text, provider = 'edge', voice = 'vi-VN-HoaiM
   return generateLocalWindowsTts(cleanText, outPath, rate);
 }
 
-// TTS Batch Queue
+// TTS Batch Queue (persisted to data/queues/tts.json)
 const ttsQueue = [];
+const ttsStore = createJobStore('tts', { maxItems: 200 });
+const persistTts = () => ttsStore.save(() => ttsQueue);
 async function enqueueTtsBatch(items) {
   const created = [];
   for (const item of items) {
@@ -446,6 +455,7 @@ async function enqueueTtsBatch(items) {
     ttsQueue.unshift(job);
     created.push(job);
   }
+  persistTts();
   processTtsQueue();
   return created;
 }
@@ -459,14 +469,21 @@ async function processTtsQueue() {
       const next = [...ttsQueue].reverse().find((j) => j.status === 'pending');
       if (!next) break;
       next.status = 'running';
+      next.startedAt = new Date().toISOString();
+      persistTts();
       try {
         const res = await generateVoiceover(next);
+        if (next.status === 'cancelled') continue;
         next.status = 'done';
         next.outputPath = res.path;
         next.usedProvider = res.provider;
       } catch (e) {
+        if (next.status === 'cancelled') continue;
         next.status = 'error';
         next.error = e.message;
+      } finally {
+        next.finishedAt = new Date().toISOString();
+        persistTts();
       }
     }
   } finally {
@@ -482,13 +499,26 @@ function listTtsQueue() {
 const sttCache = new Map();
 
 // Real STT: Local faster-whisper OR OpenAI Whisper API
-async function transcribeMedia({ filePath, model = 'small', language = 'auto', mode = 'auto' }) {
+// `words: true` additionally returns word-level timestamps ({word,start,end}[]) for karaoke captions.
+async function transcribeMedia({ filePath, model = 'small', language = 'auto', mode = 'auto', words = false }) {
   if (!filePath || !fs.existsSync(filePath)) throw new Error('File media không tồn tại.');
+  const wantWords = Boolean(words);
   const fstat = fs.statSync(filePath);
   const cacheKey = `${filePath}|${fstat.size}|${Math.round(fstat.mtimeMs)}|${model}|${language}|${mode}`;
-  if (sttCache.has(cacheKey)) {
-    return sttCache.get(cacheKey);
+  const wordsKey = `${cacheKey}|words`;
+  if (sttCache.has(wantWords ? wordsKey : cacheKey)) {
+    return sttCache.get(wantWords ? wordsKey : cacheKey);
   }
+  // A word-level result also satisfies a plain request.
+  if (!wantWords && sttCache.has(wordsKey)) {
+    const { words: _w, ...plain } = sttCache.get(wordsKey);
+    return plain;
+  }
+  const remember = (out) => {
+    if (sttCache.size > 30) sttCache.delete(sttCache.keys().next().value);
+    sttCache.set(wantWords ? wordsKey : cacheKey, out);
+    return out;
+  };
   const settings = loadSettings();
   let caps = await probeLocalAiCapabilities();
   if (!caps.faster_whisper) {
@@ -507,13 +537,13 @@ async function transcribeMedia({ filePath, model = 'small', language = 'auto', m
           '--lang', language || 'auto',
           '--model-dir', settings.sttModelsDir || '',
           '--ffmpeg', settings.ffmpegPath || 'ffmpeg',
+          ...(wantWords ? ['--words'] : []),
         ],
         900000
       );
       const out = { srt: res.srt, provider: res.provider, language: res.language };
-      if (sttCache.size > 30) sttCache.delete(sttCache.keys().next().value);
-      sttCache.set(cacheKey, out);
-      return out;
+      if (wantWords && Array.isArray(res.words)) out.words = res.words;
+      return remember(out);
     } catch (localErr) {
       localErrorMsg = localErr.message;
       if (mode === 'local') throw localErr;
@@ -552,7 +582,13 @@ async function transcribeMedia({ filePath, model = 'small', language = 'auto', m
     const form = new FormData();
     form.append('file', new Blob([buf]), path.basename(uploadPath));
     form.append('model', 'whisper-1');
-    form.append('response_format', 'srt');
+    if (wantWords) {
+      form.append('response_format', 'verbose_json');
+      form.append('timestamp_granularities[]', 'word');
+      form.append('timestamp_granularities[]', 'segment');
+    } else {
+      form.append('response_format', 'srt');
+    }
     if (language && language !== 'auto') form.append('language', language);
 
     const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
@@ -560,9 +596,33 @@ async function transcribeMedia({ filePath, model = 'small', language = 'auto', m
       headers: { Authorization: `Bearer ${openaiKey}` },
       body: form,
     });
-    const srt = await res.text();
-    if (!res.ok) throw new Error(`Whisper API lỗi (${res.status}): ${srt.slice(0, 200)}`);
-    return { srt: srt.trim(), provider: 'openai-whisper' };
+    const body = await res.text();
+    if (!res.ok) throw new Error(`Whisper API lỗi (${res.status}): ${body.slice(0, 200)}`);
+    if (!wantWords) {
+      // Billed per audio minute: use the end of the last cue as the (slightly low) duration estimate.
+      const lastTc = (body.match(/-->\s*(\d+:\d+:\d+[,.]\d+)/g) || []).pop();
+      const secs = lastTc ? tcToSeconds(lastTc.replace(/-->\s*/, '')) : 0;
+      recordUsage({ provider: 'openai', model: 'whisper-1', kind: 'stt', seconds: secs, estimated: true });
+      return remember({ srt: body.trim(), provider: 'openai-whisper' });
+    }
+
+    let data;
+    try {
+      data = JSON.parse(body);
+    } catch {
+      throw new Error('Whisper API trả về dữ liệu không hợp lệ (verbose_json).');
+    }
+    recordUsage({ provider: 'openai', model: 'whisper-1', kind: 'stt', seconds: Number(data.duration) || 0 });
+    const segs = Array.isArray(data.segments) ? data.segments : [];
+    const srt = segs
+      .filter((s) => String(s.text || '').trim())
+      .map((s, i) => `${i + 1}\n${secondsToSrtTc(s.start)} --> ${secondsToSrtTc(s.end)}\n${String(s.text).trim()}\n`)
+      .join('\n')
+      .trim();
+    const wordList = (Array.isArray(data.words) ? data.words : [])
+      .map((w) => ({ word: String(w.word || '').trim(), start: Number(w.start) || 0, end: Number(w.end) || 0 }))
+      .filter((w) => w.word);
+    return remember({ srt, provider: 'openai-whisper', language: data.language, words: wordList });
   } finally {
     if (cleanupTmp) {
       try { fs.unlinkSync(uploadPath); } catch { /* ignore */ }
@@ -570,8 +630,14 @@ async function transcribeMedia({ filePath, model = 'small', language = 'auto', m
   }
 }
 
-// STT Queue
+// STT Queue (persisted to data/queues/stt.json)
 const sttQueue = [];
+const sttStore = createJobStore('stt', {
+  maxItems: 120,
+  // Large transcripts stay in the saved .srt file; the queue keeps only a preview.
+  serialize: (j) => ({ ...j, srt: String(j.srt || '').length > 200000 ? '' : j.srt }),
+});
+const persistStt = () => sttStore.save(() => sttQueue);
 function enqueueSttJob(payload) {
   const job = {
     id: `stt_${crypto.randomBytes(4).toString('hex')}`,
@@ -589,6 +655,7 @@ function enqueueSttJob(payload) {
     createdAt: new Date().toISOString(),
   };
   sttQueue.unshift(job);
+  persistStt();
   processSttQueue();
   return job;
 }
@@ -602,6 +669,8 @@ async function processSttQueue() {
       const next = [...sttQueue].reverse().find((j) => j.status === 'pending');
       if (!next) break;
       next.status = 'running';
+      next.startedAt = new Date().toISOString();
+      persistStt();
       try {
         const res = await transcribeMedia({
           filePath: next.filePath,
@@ -620,13 +689,18 @@ async function processSttQueue() {
           output = tr.translated;
         }
         const saved = saveSrt({ filename: `${path.parse(next.filePath).name}_stt.srt`, content: output });
+        if (next.status === 'cancelled') continue;
         next.srt = output;
         next.srtPath = saved.path;
         next.usedProvider = res.provider;
         next.status = 'done';
       } catch (e) {
+        if (next.status === 'cancelled') continue;
         next.status = 'error';
         next.error = e.message;
+      } finally {
+        next.finishedAt = new Date().toISOString();
+        persistStt();
       }
     }
   } finally {
@@ -636,6 +710,59 @@ async function processSttQueue() {
 
 function listSttQueue() {
   return sttQueue.slice(0, 50);
+}
+
+// ---- Queue control shared by TTS / STT (used by the task dashboard) ----
+function queueFor(kind) {
+  if (kind === 'tts') return { list: ttsQueue, persist: persistTts, run: processTtsQueue };
+  if (kind === 'stt') return { list: sttQueue, persist: persistStt, run: processSttQueue };
+  return null;
+}
+
+function controlVoiceJob(kind, id, action) {
+  const q = queueFor(kind);
+  if (!q) return null;
+  const idx = q.list.findIndex((j) => j.id === id);
+  if (idx < 0) return null;
+  const job = q.list[idx];
+  if (action === 'cancel') {
+    // A running python worker cannot be interrupted safely; its result is discarded instead.
+    if (job.status === 'pending' || job.status === 'running') {
+      job.status = 'cancelled';
+      job.finishedAt = new Date().toISOString();
+    }
+  } else if (action === 'retry') {
+    if (job.status === 'error' || job.status === 'cancelled') {
+      job.status = 'pending';
+      job.error = null;
+      job.finishedAt = null;
+      setImmediate(q.run);
+    }
+  } else if (action === 'remove') {
+    if (job.status === 'running') job.status = 'cancelled';
+    q.list.splice(idx, 1);
+  }
+  q.persist();
+  return job;
+}
+
+function restoreVoiceQueues() {
+  const restore = (store, list) => {
+    for (const rec of store.load()) {
+      if (!rec || !rec.id || list.some((j) => j.id === rec.id)) continue;
+      if (rec.status === 'running') {
+        rec.status = 'pending';
+        rec.restored = true;
+      }
+      list.push(rec);
+    }
+  };
+  restore(ttsStore, ttsQueue);
+  restore(sttStore, sttQueue);
+  setImmediate(() => {
+    processTtsQueue();
+    processSttQueue();
+  });
 }
 
 function parseSrtBlocks(raw) {
@@ -683,10 +810,11 @@ async function translateSrt({ content, targetLang = 'Vietnamese', mode = 'online
     if (caps.ctranslate2 && caps.sentencepiece && settings.m2m100Dir && fs.existsSync(settings.m2m100Dir)) {
       ensureDir(TEMP_DIR);
       const inFile = path.join(TEMP_DIR, `m2m_${Date.now()}.json`);
+      const guarded = protectTerms(texts, 'subtitle');
       fs.writeFileSync(
         inFile,
         JSON.stringify({
-          lines: texts,
+          lines: guarded.lines,
           src_lang: sourceLang === 'auto' ? 'zh' : mapLangCode(sourceLang).split('-')[0],
           tgt_lang: mapLangCode(targetLang).split('-')[0],
         }),
@@ -695,8 +823,9 @@ async function translateSrt({ content, targetLang = 'Vietnamese', mode = 'online
       try {
         const res = await runPythonWorker('m2m100', ['--input', inFile, '--model-dir', settings.m2m100Dir], 300000);
         try { fs.unlinkSync(inFile); } catch { /* ignore */ }
+        const outLines = enforceTargets(guarded.restore(res.lines || []), texts, 'subtitle');
         const rebuilt = cues
-          .map((c, idx) => `${idx + 1}\n${c.timing}\n${res.lines[idx] || c.text}\n`)
+          .map((c, idx) => `${idx + 1}\n${c.timing}\n${outLines[idx] || c.text}\n`)
           .join('\n');
         return { translated: rebuilt.trim(), provider: res.provider };
       } catch {
@@ -705,7 +834,7 @@ async function translateSrt({ content, targetLang = 'Vietnamese', mode = 'online
     }
   }
 
-  const res = await translateBatchLines(texts, targetLang, provider, sourceLang);
+  const res = await translateBatchLines(texts, targetLang, provider, sourceLang, { scope: 'subtitle' });
   const rebuilt = cues
     .map((c, idx) => `${idx + 1}\n${c.timing}\n${res.lines[idx] || c.text}\n`)
     .join('\n');
@@ -1061,10 +1190,24 @@ async function createAiDubbing({
   addDubSub = true,
   autoCheSub = false,
   outputDir = '',
+  keepBackground = false,
+  multiSpeaker = false,
+  speakerVoices = null,
 }) {
   const targetDir = outputDir && outputDir.trim() ? outputDir.trim() : getExportsDir();
   ensureDir(targetDir);
   const stamp = Date.now().toString().slice(-5);
+  const warnings = [];
+
+  // Background separation runs in parallel with STT / translation / TTS (Demucs can take minutes).
+  let separationPromise = null;
+  if (keepBackground) {
+    if (videoPath && fs.existsSync(videoPath)) {
+      separationPromise = separateAudio({ filePath: videoPath, outputDir: targetDir }).catch((e) => ({ error: String(e.message || e) }));
+    } else {
+      warnings.push('Giữ nhạc nền cần tệp video/âm thanh gốc — bỏ qua bước tách nhạc nền.');
+    }
+  }
 
   // 1. Obtain original SRT from either subtitle layer or real STT on video/audio
   let originalSrt = String(sourceSrt || '').trim();
@@ -1107,81 +1250,145 @@ async function createAiDubbing({
     fs.writeFileSync(dubSrtPath, dubbedSrt, 'utf8');
   }
 
-  // 4. Generate timestamp-synced per-cue audio segments (up to 200 segments, 4x parallel with retry!)
+  // 4. Generate timestamp-synced per-cue audio segments (up to 200 segments, 10x parallel with retry!)
   const cues = parseDetailedSrt(dubbedSrt);
   const useProvider = voiceProfileId ? 'clone' : provider || 'capcut';
   const useVoice = targetLang === 'English' && !voiceProfileId ? 'capcut-en-recap' : voice;
-  let usedTtsProvider = useProvider;
+  const usedProviders = new Set();
   let finalAudioPath = '';
   const segDir = path.join(targetDir, `segments_${stamp}`);
 
+  // 4a. Optional speaker detection -> one voice per speaker
+  let speakers;
+  let speakerProvider = '';
+  let speakerPlan = null;
+  if (multiSpeaker) {
+    if (!videoPath || !fs.existsSync(videoPath)) {
+      warnings.push('Lồng tiếng nhiều giọng cần video/âm thanh gốc để nhận diện người nói — đang dùng một giọng.');
+    } else if (cues.length === 0 || cues.length > 200) {
+      warnings.push('Lồng tiếng nhiều giọng chỉ hỗ trợ 1–200 câu thoại có mốc thời gian — đang dùng một giọng.');
+    } else {
+      try {
+        const det = await detectSpeakers({ mediaPath: videoPath, cues });
+        speakerProvider = det.provider;
+        warnings.push(...det.notes);
+        det.labels.forEach((id, i) => { cues[i].speaker = id; });
+        speakerPlan = assignSpeakerVoices(det.speakers, {
+          targetLang,
+          mainVoice: voiceProfileId ? '' : useVoice,
+          mainProvider: useProvider,
+          voiceProfileId,
+          overrides: speakerVoices && typeof speakerVoices === 'object' ? speakerVoices : {},
+          catalog: VOICE_CATALOG,
+        });
+        speakers = det.speakers.map((s) => ({
+          id: s.id,
+          voice: speakerPlan[s.id].voice,
+          cueCount: s.cueCount,
+          gender: s.gender,
+          medianPitch: s.medianPitch,
+          pitch: speakerPlan[s.id].pitch || undefined,
+          rate: speakerPlan[s.id].rate || undefined,
+        }));
+        if (det.speakers.length === 1) warnings.push('Chỉ nhận diện được 1 người nói — toàn bộ dùng một giọng.');
+      } catch (e) {
+        warnings.push(`Không nhận diện được người nói (${String(e.message || e).slice(0, 200)}) — đang dùng một giọng.`);
+        for (const c of cues) delete c.speaker;
+        speakerPlan = null;
+      }
+    }
+  }
+
+  // Per-cue synthesis plan. `batch` is set when the cue can go through the fast edge_tts batch worker.
+  const planFor = (c) => {
+    const sp = speakerPlan && c.speaker ? speakerPlan[c.speaker] : null;
+    const prov = sp ? sp.provider : useProvider;
+    const v = sp ? sp.voice : useVoice;
+    const profile = sp ? sp.voiceProfileId : voiceProfileId;
+    let batch = null;
+    if (!profile && (prov === 'capcut' || prov === 'edge')) {
+      const capPreset = VOICE_CATALOG.capcut.find((x) => x.id === v);
+      const baseVoice = capPreset ? capPreset.baseVoice : v && String(v).includes('Neural') ? v : 'vi-VN-HoaiMyNeural';
+      batch = {
+        voice: baseVoice,
+        rate: (sp && sp.rate) || (capPreset ? capPreset.rate : '+0%'),
+        pitch: (sp && sp.pitch) || (capPreset ? capPreset.pitch : '+0Hz'),
+        label: capPreset ? `capcut-batch:${capPreset.id}` : '',
+      };
+    }
+    return { provider: prov, voice: v, voiceProfileId: profile, rate: sp ? sp.rate : '', pitch: sp ? sp.pitch : '', batch };
+  };
+
   if (cues.length > 0 && cues.length <= 200) {
     ensureDir(segDir);
+    const plans = cues.map(planFor);
 
-    // Fast path: 1 single Python process running 10 concurrent async edge_tts tasks (skip if Edge on cooldown!)
-    let batchDone = false;
-    if (!voiceProfileId && (useProvider === 'capcut' || useProvider === 'edge') && Date.now() >= edgeCooldownUntil) {
-      const capPreset = VOICE_CATALOG.capcut.find((v) => v.id === useVoice);
-      const batchVoice = capPreset ? capPreset.baseVoice : useVoice || 'vi-VN-HoaiMyNeural';
-      const batchRate = capPreset ? capPreset.rate : '+0%';
-      const batchPitch = capPreset ? capPreset.pitch : '+0Hz';
+    // Fast path: 1 Python process per voice running 10 concurrent async edge_tts tasks (skip if Edge on cooldown!)
+    const groups = new Map();
+    plans.forEach((p, idx) => {
+      if (!p.batch) return;
+      const key = `${p.batch.voice}|${p.batch.rate}|${p.batch.pitch}`;
+      if (!groups.has(key)) groups.set(key, { ...p.batch, idx: [] });
+      groups.get(key).idx.push(idx);
+    });
+    if (groups.size > 0 && Date.now() >= edgeCooldownUntil) {
       const caps = await probeLocalAiCapabilities();
       if (caps.edge_tts) {
         ensureDir(TEMP_DIR);
-        const batchFile = path.join(TEMP_DIR, `edge_batch_${Date.now()}.json`);
-        const items = cues.map((c, idx) => ({
-          index: idx,
-          text: c.text,
-          outPath: path.join(segDir, `AUDIO_${String(idx + 1).padStart(3, '0')}.mp3`),
-        }));
-        fs.writeFileSync(batchFile, JSON.stringify({ items, voice: batchVoice, rate: batchRate, pitch: batchPitch, concurrency: 10 }), 'utf8');
-        try {
-          const bres = await runPythonWorker('edge_tts_batch', ['--input', batchFile], 60000);
-          try { fs.unlinkSync(batchFile); } catch { /* ignore */ }
-          let okCount = 0;
-          for (const r of bres.results || []) {
-            if (r.ok && r.path && fs.existsSync(r.path)) {
+        for (const g of groups.values()) {
+          if (Date.now() < edgeCooldownUntil) break;
+          const batchFile = path.join(TEMP_DIR, `edge_batch_${Date.now()}_${Math.random().toString(16).slice(2, 6)}.json`);
+          const items = g.idx.map((idx) => ({
+            index: idx,
+            text: cues[idx].text,
+            outPath: path.join(segDir, `AUDIO_${String(idx + 1).padStart(3, '0')}.mp3`),
+          }));
+          fs.writeFileSync(batchFile, JSON.stringify({ items, voice: g.voice, rate: g.rate, pitch: g.pitch, concurrency: 10 }), 'utf8');
+          try {
+            const bres = await runPythonWorker('edge_tts_batch', ['--input', batchFile], 60000);
+            let okCount = 0;
+            for (const r of bres.results || []) {
               const c = cues[r.index];
-              if (c) {
+              if (r.ok && r.path && fs.existsSync(r.path) && c) {
                 c.audioPath = r.path;
                 c.audioName = path.basename(r.path);
                 okCount++;
               }
             }
-          }
-          if (okCount > 0) {
-            usedTtsProvider = capPreset ? `capcut-batch:${capPreset.id}` : bres.provider;
-            batchDone = true;
-          } else {
+            if (okCount > 0) usedProviders.add(g.label || bres.provider);
             // Edge TTS returned 0/N (Microsoft rate-limited) -> trip circuit breaker for 90s so fallback is instant!
+            else edgeCooldownUntil = Date.now() + 90000;
+          } catch {
             edgeCooldownUntil = Date.now() + 90000;
+          } finally {
+            try { fs.unlinkSync(batchFile); } catch { /* ignore */ }
           }
-        } catch {
-          try { fs.unlinkSync(batchFile); } catch { /* ignore */ }
-          edgeCooldownUntil = Date.now() + 90000;
         }
       }
     }
 
-    // Fallback or fill any single missed cue using 10-way concurrent worker (instant with Google fast fallback!)
+    // Fallback or fill any missed cue using 10-way concurrent worker (instant with Google fast fallback!)
     const missingIdx = cues.map((c, idx) => (!c.audioPath ? idx : -1)).filter((i) => i >= 0);
-    if (!batchDone || missingIdx.length > 0) {
+    if (missingIdx.length > 0) {
       const CONCURRENCY = 10;
       let cursor = 0;
       const worker = async () => {
         while (cursor < missingIdx.length) {
           const i = missingIdx[cursor++];
           const c = cues[i];
+          const p = plans[i];
           let ok = false;
           for (let attempt = 0; attempt < 2 && !ok; attempt++) {
             try {
               const res = await generateVoiceover({
                 text: c.text,
-                provider: useProvider,
-                voice: useVoice,
-                voiceProfileId,
+                provider: p.provider,
+                voice: p.voice,
+                voiceProfileId: p.voiceProfileId,
+                rate: p.rate || 0,
+                pitch: p.pitch || 0,
               });
-              usedTtsProvider = res.provider;
+              usedProviders.add(res.provider);
               const segName = `AUDIO_${String(i + 1).padStart(3, '0')}${path.extname(res.path) || '.mp3'}`;
               const segFile = path.join(segDir, segName);
               fs.copyFileSync(res.path, segFile);
@@ -1222,8 +1429,9 @@ async function createAiDubbing({
     const masterOut = path.join(targetDir, `dub_master_${stamp}.mp3`);
     try {
       finalAudioPath = await mergeTimedAudioSegments(cues, masterOut);
-    } catch {
+    } catch (e) {
       finalAudioPath = cues.find((c) => c.audioPath)?.audioPath || '';
+      warnings.push(`Không ghép được các đoạn lồng tiếng thành một tệp (${String(e.message || e).slice(0, 160)}) — tạm dùng đoạn đầu tiên.`);
     }
     // Rewrite dubbedSrt with clean clamped timestamps so exported subtitles match audio!
     if (dubSrtPath) {
@@ -1238,7 +1446,7 @@ async function createAiDubbing({
       voice: useVoice,
       voiceProfileId,
     });
-    usedTtsProvider = tts.provider;
+    usedProviders.add(tts.provider);
     finalAudioPath = tts.path;
     if (path.resolve(path.dirname(tts.path)) !== path.resolve(targetDir)) {
       const dest = path.join(targetDir, path.basename(tts.path));
@@ -1247,9 +1455,37 @@ async function createAiDubbing({
     }
   }
 
+  // 5. Background stem: dub sits on the full-level instrumental instead of the original ducked to 25%.
+  let backgroundPath = '';
+  let separationProvider = '';
+  let mixedAudioPath = '';
+  if (separationPromise) {
+    const sep = await separationPromise;
+    if (sep.error) {
+      warnings.push(`Tách nhạc nền thất bại: ${sep.error}`);
+    } else {
+      warnings.push(...(sep.notes || []));
+      if (sep.backgroundPath) {
+        backgroundPath = sep.backgroundPath;
+        separationProvider = sep.provider;
+        if (finalAudioPath && fs.existsSync(finalAudioPath)) {
+          try {
+            mixedAudioPath = await mixDubOverBackground(finalAudioPath, backgroundPath, path.join(targetDir, `dub_mix_${stamp}.mp3`));
+          } catch (e) {
+            warnings.push(`Không trộn được lồng tiếng với nhạc nền: ${String(e.message || e).slice(0, 200)}`);
+          }
+        }
+      } else {
+        separationProvider = sep.provider;
+        if (sep.message) warnings.push(sep.message);
+      }
+    }
+  }
+
+  const ttsProvider = [...usedProviders].filter(Boolean).join(', ') || useProvider;
   return {
     audioPath: finalAudioPath,
-    ttsProvider: usedTtsProvider,
+    ttsProvider,
     sttProvider,
     translateProvider: tr.provider,
     originalSrtPath,
@@ -1258,11 +1494,21 @@ async function createAiDubbing({
     cues,
     autoCheSub: Boolean(autoCheSub),
     cueCount: cues.length,
+    backgroundPath: backgroundPath || undefined,
+    separationProvider: separationProvider || undefined,
+    // Dub master already mixed over the background stem at full level (play this with the original muted).
+    mixedAudioPath: mixedAudioPath || undefined,
+    speakers,
+    speakerProvider: speakerProvider || undefined,
+    warnings: warnings.length ? warnings : undefined,
   };
 }
 
+restoreVoiceQueues();
+
 module.exports = {
   VOICE_CATALOG,
+  controlVoiceJob,
   readVoiceProfiles,
   saveVoiceProfiles,
   probeLocalAiCapabilities,

@@ -13,6 +13,8 @@ import {
   Headphones,
   Trash2,
   User,
+  ListChecks,
+  Clapperboard,
 } from 'lucide-react';
 import { api, SystemStats } from '../api';
 
@@ -28,6 +30,8 @@ export type ModuleId =
   | 'subtitles'
   | 'automation'
   | 'voice_clone'
+  | 'tasks'
+  | 'shorts'
   | 'settings';
 
 interface Props {
@@ -39,6 +43,7 @@ interface Props {
 const NAV_ITEMS: Array<{ id: ModuleId; label: string; icon: typeof Film; color: string }> = [
   { id: 'projects', label: 'Edit Video', icon: Film, color: '#a855f7' },
   { id: 'comics', label: 'Dịch truyện', icon: BookOpen, color: '#22c55e' },
+  { id: 'shorts', label: 'Shorts & Tiêu đề', icon: Clapperboard, color: '#ec4899' },
   { id: 'downloader', label: 'Tải video', icon: Download, color: '#3b82f6' },
   { id: 'manga_dl', label: 'Tải manga', icon: ImageDown, color: '#06b6d4' },
   { id: 'tts', label: 'TTS', icon: Volume2, color: '#f97316' },
@@ -46,14 +51,27 @@ const NAV_ITEMS: Array<{ id: ModuleId; label: string; icon: typeof Film; color: 
   { id: 'subtitles', label: 'Phụ đề', icon: Subtitles, color: '#94a3b8' },
   { id: 'automation', label: 'Auto', icon: Workflow, color: '#c084fc' },
   { id: 'voice_clone', label: 'Giọng clone', icon: AudioLines, color: '#818cf8' },
+  { id: 'tasks', label: 'Tác vụ', icon: ListChecks, color: '#f472b6' },
 ];
 
 export function Sidebar({ active, onSelect, onOpenMcp }: Props) {
   const [stats, setStats] = useState<SystemStats>({ cpu: 5, gpu: 0, ram: 45 });
   const [toast, setToast] = useState<string | null>(null);
+  const [taskBadge, setTaskBadge] = useState<{ active: number; error: number }>({ active: 0, error: 0 });
 
   useEffect(() => {
-    const load = () => api.systemStats().then(setStats).catch(() => {});
+    const load = () => {
+      api.systemStats().then(setStats).catch(() => {});
+      api
+        .listTasks()
+        .then(({ tasks }) =>
+          setTaskBadge({
+            active: tasks.filter((t) => t.status === 'running' || t.status === 'queued' || t.status === 'paused').length,
+            error: tasks.filter((t) => t.status === 'error').length,
+          })
+        )
+        .catch(() => {});
+    };
     load();
     const t = setInterval(load, 3000);
     return () => clearInterval(t);
@@ -89,6 +107,21 @@ export function Sidebar({ active, onSelect, onOpenMcp }: Props) {
                 </span>
                 <span>{item.label}</span>
               </span>
+              {item.id === 'tasks' && (taskBadge.active > 0 || taskBadge.error > 0) && (
+                <span
+                  title={`${taskBadge.active} đang chạy/chờ • ${taskBadge.error} lỗi`}
+                  style={{
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    padding: '1px 7px',
+                    borderRadius: 999,
+                    background: taskBadge.error > 0 ? 'rgba(248,113,113,0.2)' : 'rgba(56,189,248,0.2)',
+                    color: taskBadge.error > 0 ? '#f87171' : '#38bdf8',
+                  }}
+                >
+                  {taskBadge.active > 0 ? taskBadge.active : `!${taskBadge.error}`}
+                </span>
+              )}
             </button>
           );
         })}

@@ -3,8 +3,22 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { loadSettings, DATA_DIR, ensureDir } = require('./config');
+const { createJobStore, onShutdown, INTERRUPTED_NOTE } = require('./jobstore');
 
 const editorJobs = new Map();
+const editorStore = createJobStore('editor', {
+  serialize: (job) => {
+    const { process: _p, ...rest } = job;
+    return { ...rest, logs: (job.logs || []).slice(-60) };
+  },
+});
+onShutdown(() => {
+  for (const job of editorJobs.values()) {
+    if (job.status === 'running' && job.process) {
+      try { job.process.kill(); } catch { /* ignore */ }
+    }
+  }
+});
 const PROJECTS_STATE_DIR = path.join(DATA_DIR, 'projects_state');
 const CACHE_THUMBS_DIR = path.join(DATA_DIR, 'cache', 'editor-thumbs');
 
@@ -136,35 +150,39 @@ function parseFfmpegTimeSec(str) {
   return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
 }
 
-function runFfmpegJob({ action, inputPath, outputName, args, encoder = 'CPU x264', fallbackCpuArgs = null, targetDurationSec = 0 }) {
+const MAX_CONCURRENT_RENDERS = 2;
+
+function persistEditorJobs() {
+  editorStore.save(() => editorJobs.values());
+}
+
+function finishEditorJob(job, status, error = null) {
+  job.status = status;
+  job.error = error;
+  job.process = null;
+  job.finishedAt = new Date().toISOString();
+  if (status === 'done') job.progress = 100;
+  persistEditorJobs();
+  pumpRenderQueue();
+}
+
+function launchFfmpegJob(job) {
   const settings = loadSettings();
-  const exportsDir = getExportsDir();
-  const jobId = crypto.randomBytes(6).toString('hex');
-  const safeOut = path.basename(outputName);
-  const outputPath = path.join(exportsDir, safeOut);
+  ensureDir(path.dirname(job.outputPath));
+  job.status = 'running';
+  job.error = null;
+  job.progress = 0;
+  job.startedAt = new Date().toISOString();
+  persistEditorJobs();
 
-  const job = {
-    id: jobId,
-    action,
-    inputPath,
-    outputPath,
-    outputName: safeOut,
-    status: 'running',
-    progress: 0,
-    speed: '',
-    encoder,
-    error: null,
-    logs: [],
-    createdAt: new Date().toISOString(),
-  };
-  editorJobs.set(jobId, job);
-
-  let totalSec = Number(targetDurationSec) || 0;
+  let totalSec = Number(job.targetDurationSec) || 0;
 
   const launch = (runArgs, encLabel, canFallback) => {
     job.encoder = encLabel;
-    const fullArgs = ['-y', ...runArgs, outputPath];
+    const fullArgs = ['-y', ...runArgs, job.outputPath];
     const child = spawn(settings.ffmpegPath, fullArgs, { windowsHide: true });
+    job.process = child;
+    let lastPersist = 0;
 
     child.stderr.on('data', (chunk) => {
       const text = chunk.toString('utf8');
@@ -184,29 +202,148 @@ function runFfmpegJob({ action, inputPath, outputName, args, encoder = 'CPU x264
       }
       job.logs.push(...lines);
       if (job.logs.length > 60) job.logs = job.logs.slice(-60);
+      if (Date.now() - lastPersist > 2000) {
+        lastPersist = Date.now();
+        persistEditorJobs();
+      }
     });
 
+    let settled = false;
     child.on('error', (err) => {
-      job.status = 'error';
-      job.error = err.message;
+      if (settled) return;
+      settled = true;
+      if (job.status === 'cancelled') return;
+      finishEditorJob(job, 'error', err.message);
     });
 
     child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      if (job.status === 'cancelled') {
+        job.process = null;
+        return;
+      }
       if (code === 0) {
-        job.status = 'done';
-        job.progress = 100;
-      } else if (canFallback && fallbackCpuArgs) {
+        finishEditorJob(job, 'done');
+      } else if (canFallback && job.fallbackCpuArgs) {
         job.logs.push('[NVENC] Chuyển sang CPU veryfast fallback...');
-        launch(fallbackCpuArgs, 'CPU libx264 (veryfast)', false);
+        launch(job.fallbackCpuArgs, 'CPU libx264 (veryfast)', false);
       } else {
-        job.status = 'error';
-        job.error = job.logs[job.logs.length - 1] || `ffmpeg exited with code ${code}`;
+        finishEditorJob(job, 'error', job.logs[job.logs.length - 1] || `ffmpeg exited with code ${code}`);
       }
     });
   };
 
-  launch(args, encoder, Boolean(fallbackCpuArgs));
+  launch(job.args, job.encoder, Boolean(job.fallbackCpuArgs));
+}
+
+function pumpRenderQueue() {
+  const all = Array.from(editorJobs.values());
+  let running = all.filter((j) => j.status === 'running').length;
+  const queued = all.filter((j) => j.status === 'queued').sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  for (const job of queued) {
+    if (running >= MAX_CONCURRENT_RENDERS) break;
+    running++;
+    launchFfmpegJob(job);
+  }
+}
+
+function runFfmpegJob({ action, inputPath, outputName, args, encoder = 'CPU x264', fallbackCpuArgs = null, targetDurationSec = 0, batchId = null }) {
+  const exportsDir = getExportsDir();
+  const jobId = crypto.randomBytes(6).toString('hex');
+  const safeOut = path.basename(outputName);
+  const outputPath = path.join(exportsDir, safeOut);
+
+  // The full ffmpeg recipe is stored on the job so it can be re-run after an app restart.
+  const job = {
+    id: jobId,
+    action,
+    inputPath,
+    outputPath,
+    outputName: safeOut,
+    status: 'queued',
+    progress: 0,
+    speed: '',
+    encoder,
+    args,
+    fallbackCpuArgs,
+    targetDurationSec,
+    batchId,
+    error: null,
+    logs: [],
+    createdAt: new Date().toISOString(),
+    finishedAt: null,
+    process: null,
+  };
+  editorJobs.set(jobId, job);
+  persistEditorJobs();
+  pumpRenderQueue();
+  // Return a JSON-safe snapshot (the live job holds the ChildProcess).
+  return serializeEditorJob(job);
+}
+
+function cancelEditorJob(jobId) {
+  const job = editorJobs.get(jobId);
+  if (!job) return null;
+  if (job.status !== 'running' && job.status !== 'queued') return job;
+  const proc = job.process;
+  job.status = 'cancelled';
+  job.finishedAt = new Date().toISOString();
+  job.process = null;
+  if (proc) {
+    try { proc.kill(); } catch { /* ignore */ }
+  }
+  persistEditorJobs();
+  pumpRenderQueue();
   return job;
+}
+
+function retryEditorJob(jobId) {
+  const job = editorJobs.get(jobId);
+  if (!job) return null;
+  if (job.status === 'running' || job.status === 'queued') return job;
+  if (!Array.isArray(job.args)) throw new Error('Job này không còn công thức render để chạy lại.');
+  job.status = 'queued';
+  job.error = null;
+  job.progress = 0;
+  job.finishedAt = null;
+  job.logs.push('[Thử lại] Operator yêu cầu render lại.');
+  persistEditorJobs();
+  pumpRenderQueue();
+  return job;
+}
+
+function removeEditorJob(jobId) {
+  const job = editorJobs.get(jobId);
+  if (!job) return false;
+  cancelEditorJob(jobId);
+  editorJobs.delete(jobId);
+  persistEditorJobs();
+  return true;
+}
+
+function serializeEditorJob(job) {
+  const { process: _p, args: _a, fallbackCpuArgs: _f, ...rest } = job;
+  return rest;
+}
+
+function restoreEditorJobs() {
+  for (const rec of editorStore.load()) {
+    if (!rec || !rec.id || editorJobs.has(rec.id)) continue;
+    const job = { ...rec, logs: Array.isArray(rec.logs) ? rec.logs : [], process: null };
+    if (job.status === 'running' || job.status === 'queued') {
+      if (Array.isArray(job.args)) {
+        if (job.status === 'running') job.logs.push(INTERRUPTED_NOTE);
+        job.status = 'queued';
+        job.progress = 0;
+      } else {
+        job.status = 'error';
+        job.error = 'Bị gián đoạn khi tắt app và không có công thức để chạy lại.';
+      }
+    }
+    editorJobs.set(job.id, job);
+  }
+  setImmediate(pumpRenderQueue);
 }
 
 function waitForEditorJob(jobId, timeoutMs = 600000) {
@@ -218,9 +355,9 @@ function waitForEditorJob(jobId, timeoutMs = 600000) {
       if (job.status === 'done') {
         clearInterval(timer);
         resolve(job);
-      } else if (job.status === 'error') {
+      } else if (job.status === 'error' || job.status === 'cancelled') {
         clearInterval(timer);
-        reject(new Error(job.error || 'FFmpeg thất bại.'));
+        reject(new Error(job.error || (job.status === 'cancelled' ? 'Render đã bị huỷ.' : 'FFmpeg thất bại.')));
       } else if (Date.now() - start > timeoutMs) {
         clearInterval(timer);
         reject(new Error('Hết thời gian chờ FFmpeg render.'));
@@ -229,12 +366,84 @@ function waitForEditorJob(jobId, timeoutMs = 600000) {
   });
 }
 
+/**
+ * Quick synchronous probe used while building an export: whether the source has an audio stream
+ * (silent clips must not map [0:a]) and its duration. If ffprobe is unavailable we assume audio
+ * exists, which keeps the previous behaviour.
+ */
+function probeSourceSync(filePath) {
+  try {
+    const { spawnSync } = require('child_process');
+    const settings = loadSettings();
+    const r = spawnSync(
+      getFfprobePath(settings.ffmpegPath),
+      ['-v', 'error', '-show_entries', 'stream=codec_type:format=duration', '-of', 'json', filePath],
+      { timeout: 10000, windowsHide: true, encoding: 'utf8' }
+    );
+    if (r.status !== 0 || !r.stdout) return { hasAudio: true, duration: 0, probed: false };
+    const data = JSON.parse(r.stdout);
+    const streams = Array.isArray(data.streams) ? data.streams : [];
+    return {
+      hasAudio: streams.some((st) => st.codec_type === 'audio'),
+      duration: Number(data.format?.duration) || 0,
+      probed: true,
+    };
+  } catch {
+    return { hasAudio: true, duration: 0, probed: false };
+  }
+}
+
+/** "HH:MM:SS(.ms)", "MM:SS" or plain seconds -> seconds (NaN when empty / invalid). */
+function timeToSec(v) {
+  if (v === undefined || v === null || v === '') return NaN;
+  if (typeof v === 'number') return v;
+  const s = String(v).trim().replace(',', '.');
+  if (/^\d+(\.\d+)?$/.test(s)) return Number(s);
+  const parts = s.split(':').map(Number);
+  if (parts.some((p) => Number.isNaN(p))) return NaN;
+  return parts.reduce((acc, p) => acc * 60 + p, 0);
+}
+
+/**
+ * Trim window with ABSOLUTE start / end times. `-ss` is an input option (fast seek), which
+ * resets timestamps to 0, so an output `-to` would be read as a duration — use `-t end-start`.
+ */
+function buildTrimArgs(startTime, endTime) {
+  const start = timeToSec(startTime);
+  const end = timeToSec(endTime);
+  const hasStart = Number.isFinite(start) && start > 0;
+  const hasEnd = Number.isFinite(end) && end > 0 && (!hasStart || end > start);
+  const before = hasStart ? ['-ss', start.toFixed(3)] : [];
+  const after = [];
+  let durationSec = 0;
+  if (hasEnd) {
+    durationSec = hasStart ? end - start : end;
+    after.push('-t', durationSec.toFixed(3));
+  }
+  return { before, after, durationSec };
+}
+
 function escapeFfmpegText(str) {
   return String(str || '')
     .replace(/\\/g, '\\\\')
     .replace(/:/g, '\\:')
     .replace(/'/g, "\\'")
     .replace(/%/g, '\\%');
+}
+
+/**
+ * drawtext text option that survives any characters (', %, :, \, newlines, emoji): the text is
+ * written to a UTF-8 file and read with `textfile=` + `expansion=none`, so only the file path has
+ * to be escaped for the filtergraph.
+ */
+function drawtextTextOption(str) {
+  const dir = path.join(DATA_DIR, 'cache', 'drawtext');
+  ensureDir(dir);
+  const text = String(str || '').replace(/\r\n?/g, '\n');
+  const hash = crypto.createHash('md5').update(text).digest('hex').slice(0, 16);
+  const fp = path.join(dir, `t_${hash}.txt`);
+  if (!fs.existsSync(fp)) fs.writeFileSync(fp, text, 'utf8');
+  return `textfile='${escapeFilterPath(fp)}':expansion=none`;
 }
 
 function escapeFilterPath(filePath) {
@@ -268,7 +477,7 @@ function buildWatermarkDrawtext(opts) {
   const cfg = opts.watermarkConfig || null;
   const enabled = cfg ? Boolean(cfg.enabled && String(cfg.text || '').trim()) : Boolean(opts.watermarkOn && String(opts.watermarkText || '').trim());
   if (!enabled) return '';
-  const text = escapeFfmpegText((cfg?.text || opts.watermarkText || 'N3ON STUDIO').trim());
+  const textOpt = drawtextTextOption((cfg?.text || opts.watermarkText || 'N3ON STUDIO').trim());
   const fontPath = getWindowsFontPath(cfg?.font || 'Segoe UI', cfg?.bold !== false, Boolean(cfg?.italic));
   const fontOpt = fontPath ? `fontfile='${fontPath}':` : '';
   const fsSz = Math.max(14, Math.min(120, Number(cfg?.fontSize) || 34));
@@ -304,7 +513,7 @@ function buildWatermarkDrawtext(opts) {
     extra += `:box=1:boxcolor=${bcol}@${bop.toFixed(2)}:boxborderw=10`;
   }
 
-  return `drawtext=${fontOpt}text='${text}':x=${xExpr}:y=${yExpr}:fontsize=${fsSz}:fontcolor=${colHex}@${alpha.toFixed(2)}${alphaOpt}${extra}`;
+  return `drawtext=${fontOpt}${textOpt}:x=${xExpr}:y=${yExpr}:fontsize=${fsSz}:fontcolor=${colHex}@${alpha.toFixed(2)}${alphaOpt}${extra}`;
 }
 
 function buildFilterPreset(filterPreset) {
@@ -366,6 +575,30 @@ function buildCropPreset(cropPreset) {
   }
 }
 
+function sanitizeOutputSuffix(suffix) {
+  const clean = String(suffix || '').replace(/[^\w\-. ]/g, '').trim().slice(0, 40);
+  if (!clean) return '';
+  return /^[_\-.]/.test(clean) ? clean : `_${clean}`;
+}
+
+/** Output file name for a studio export; with a suffix it is `<base><suffix>.mp4` unless already taken. */
+function studioOutputName(base, stamp, suffix) {
+  const sfx = sanitizeOutputSuffix(suffix);
+  if (!sfx) return `${base}_studio_${stamp}.mp4`;
+  const exportsDir = getExportsDir();
+  const pending = new Set(
+    Array.from(editorJobs.values())
+      .filter((j) => j.status === 'queued' || j.status === 'running')
+      .map((j) => path.basename(j.outputPath || ''))
+  );
+  const free = (name) => !pending.has(name) && !fs.existsSync(path.join(exportsDir, name));
+  if (free(`${base}${sfx}.mp4`)) return `${base}${sfx}.mp4`;
+  for (let i = 2; i < 1000; i++) {
+    if (free(`${base}${sfx}_${i}.mp4`)) return `${base}${sfx}_${i}.mp4`;
+  }
+  return `${base}${sfx}_${stamp}.mp4`;
+}
+
 function buildStudioExportJob(opts) {
   const inputPath = opts.inputPath;
   const base = path.parse(inputPath).name.replace(/[^\w\-\s]/g, '').slice(0, 60) || 'video';
@@ -401,13 +634,9 @@ function buildStudioExportJob(opts) {
   const outH = h || 1080;
 
   const args = [];
-  if (opts.startTime && opts.startTime !== '00:00:00' && opts.startTime !== '0') {
-    args.push('-ss', String(opts.startTime));
-  }
-  args.push('-i', inputPath);
-  if (opts.endTime && opts.endTime !== '00:00:00' && opts.endTime !== '0') {
-    args.push('-to', String(opts.endTime));
-  }
+  const trimWindow = buildTrimArgs(opts.startTime, opts.endTime);
+  args.push(...trimWindow.before, '-i', inputPath, ...trimWindow.after);
+  const srcInfo = probeSourceSync(inputPath);
 
   const hasVoice = Boolean(opts.voiceoverPath && fs.existsSync(opts.voiceoverPath));
   const hasBgm = Boolean(opts.bgmPath && fs.existsSync(opts.bgmPath));
@@ -479,6 +708,29 @@ function buildStudioExportJob(opts) {
   let useComplexVideo = Boolean(cheSubFilter);
   let videoFilterGraph = '';
 
+  const plannedClips = Array.isArray(opts.videoClips)
+    ? opts.videoClips
+        .map((c) => ({ startSec: Math.max(0, Number(c.startSec) || 0), endSec: Math.max(0, Number(c.endSec) || 0) }))
+        .filter((c) => c.endSec > c.startSec + 0.15)
+    : [];
+  const speedFactor = Number(opts.speed || 1) >= 0.5 && Number(opts.speed || 1) <= 2 ? Number(opts.speed || 1) : 1;
+  const startSec = Math.max(0, timeToSec(opts.startTime) || 0);
+  const sourceSpanSec = plannedClips.length
+    ? plannedClips.reduce((sum, c) => sum + (c.endSec - c.startSec), 0)
+    : trimWindow.durationSec || (srcInfo.duration ? Math.max(0, srcInfo.duration - startSec) : 0);
+  const outDurationSec = sourceSpanSec / speedFactor;
+  // fade_in_out: fade in at 0 and fade out over the last 0.6s (needs the output length).
+  const fadeFilters = () => {
+    if (opts.transitionPreset !== 'fade_in_out') return [];
+    const out = ['fade=t=in:st=0:d=0.6'];
+    if (outDurationSec > 1.5) out.push(`fade=t=out:st=${(outDurationSec - 0.6).toFixed(2)}:d=0.6`);
+    return out;
+  };
+  const opacityVal = Number(opts.opacity !== undefined ? opts.opacity : 1);
+  const opacityFilter = opacityVal < 0.99 && opacityVal >= 0.1
+    ? `eq=brightness=${((opacityVal - 1) * 0.5).toFixed(2)}:contrast=${opacityVal.toFixed(2)}`
+    : '';
+
   if (opts.aspectFill === 'blur_bg') {
     useComplexVideo = true;
     const preChain = vf.length ? `${vf.join(',')},` : '';
@@ -492,19 +744,17 @@ function buildStudioExportJob(opts) {
     if (spd && spd !== 1 && spd >= 0.5 && spd <= 2) {
       postFilters.push(`setpts=${(1 / spd).toFixed(3)}*PTS`);
     }
-    if (opts.transitionPreset === 'fade_in_out') {
-      postFilters.push('fade=t=in:st=0:d=0.6');
-    }
+    postFilters.push(...fadeFilters());
     const fontPath = getWindowsFontPath();
     const fontOpt = fontPath ? `fontfile='${fontPath}':` : '';
     const wmDraw = buildWatermarkDrawtext(opts);
     if (wmDraw) postFilters.push(wmDraw);
     if (opts.overlayText && opts.overlayText.trim()) {
-      const txt = escapeFfmpegText(opts.overlayText.trim());
+      const txtOpt = drawtextTextOption(opts.overlayText.trim());
       const fsSz = Math.max(16, Math.min(96, Number(opts.overlayFontSize) || 40));
       const yPct = Math.max(5, Math.min(92, Number(opts.overlayY) || 15)) / 100;
       const col = (opts.overlayColor || '#ffffff').replace('#', '0x');
-      postFilters.push(`drawtext=${fontOpt}text='${txt}':x=(w-text_w)/2:y=h*${yPct.toFixed(2)}:fontsize=${fsSz}:fontcolor=${col}:borderw=3:bordercolor=black`);
+      postFilters.push(`drawtext=${fontOpt}${txtOpt}:x=(w-text_w)/2:y=h*${yPct.toFixed(2)}:fontsize=${fsSz}:fontcolor=${col}:borderw=3:bordercolor=black`);
     }
     if (effectiveSubPath && fs.existsSync(effectiveSubPath)) {
       const subEsc = escapeFilterPath(effectiveSubPath);
@@ -516,7 +766,7 @@ function buildStudioExportJob(opts) {
     videoFilterGraph =
       `${chePrefix}split=2[bg][fg];` +
       `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=22:4[bgb];` +
-      `[fg]scale=${Math.round(outW * zoomScale)}:${Math.round(outH * zoomScale)}:force_original_aspect_ratio=decrease[fgs];` +
+      `[fg]scale=${Math.round(outW * zoomScale)}:${Math.round(outH * zoomScale)}:force_original_aspect_ratio=decrease${opacityFilter ? `,${opacityFilter}` : ''}[fgs];` +
       `[bgb][fgs]overlay=(W-w)*${posX.toFixed(2)}:(H-h)*${posY.toFixed(2)}${postChain}[vout]`;
   } else {
     if (opts.aspectFill === 'fill') {
@@ -531,10 +781,7 @@ function buildStudioExportJob(opts) {
       }
     }
 
-    const op = Number(opts.opacity !== undefined ? opts.opacity : 1);
-    if (op < 0.99 && op >= 0.1) {
-      vf.push(`eq=brightness=${((op - 1) * 0.5).toFixed(2)}:contrast=${op.toFixed(2)}`);
-    }
+    if (opacityFilter) vf.push(opacityFilter);
 
     const fp = buildFilterPreset(opts.filterPreset);
     if (fp) vf.push(fp);
@@ -546,9 +793,7 @@ function buildStudioExportJob(opts) {
     if (spd && spd !== 1 && spd >= 0.5 && spd <= 2) {
       vf.push(`setpts=${(1 / spd).toFixed(3)}*PTS`);
     }
-    if (opts.transitionPreset === 'fade_in_out') {
-      vf.push('fade=t=in:st=0:d=0.6');
-    }
+    vf.push(...fadeFilters());
 
     const fontPath = getWindowsFontPath();
     const fontOpt = fontPath ? `fontfile='${fontPath}':` : '';
@@ -557,11 +802,11 @@ function buildStudioExportJob(opts) {
     if (wmDraw) vf.push(wmDraw);
 
     if (opts.overlayText && opts.overlayText.trim()) {
-      const txt = escapeFfmpegText(opts.overlayText.trim());
+      const txtOpt = drawtextTextOption(opts.overlayText.trim());
       const fsSz = Math.max(16, Math.min(96, Number(opts.overlayFontSize) || 40));
       const yPct = Math.max(5, Math.min(92, Number(opts.overlayY) || 15)) / 100;
       const col = (opts.overlayColor || '#ffffff').replace('#', '0x');
-      vf.push(`drawtext=${fontOpt}text='${txt}':x=(w-text_w)/2:y=h*${yPct.toFixed(2)}:fontsize=${fsSz}:fontcolor=${col}:borderw=3:bordercolor=black`);
+      vf.push(`drawtext=${fontOpt}${txtOpt}:x=(w-text_w)/2:y=h*${yPct.toFixed(2)}:fontsize=${fsSz}:fontcolor=${col}:borderw=3:bordercolor=black`);
     }
 
     if (effectiveSubPath && fs.existsSync(effectiveSubPath)) {
@@ -588,6 +833,7 @@ function buildStudioExportJob(opts) {
   const origVol = opts.muteOriginal ? 0 : Number(opts.volume !== undefined ? opts.volume : 1);
   const voiceVol = Number(opts.voiceVolume !== undefined ? opts.voiceVolume : 1.0);
   const bgmVol = Number(opts.bgmVolume !== undefined ? opts.bgmVolume : 0.22);
+  const useOrigAudio = srcInfo.hasAudio && !opts.muteOriginal && origVol > 0.01 && !opts.replaceOriginalAudio;
 
   if (useComplexVideo || hasVoice || hasBgm || hasMultiClips) {
     const complexParts = [];
@@ -595,7 +841,7 @@ function buildStudioExportJob(opts) {
     let srcA = '[0:a]';
 
     if (hasMultiClips) {
-      const wantOrigA = !opts.muteOriginal && origVol > 0.01 && !opts.replaceOriginalAudio;
+      const wantOrigA = useOrigAudio;
       const concatInputs = [];
       for (let i = 0; i < validClips.length; i++) {
         const c = validClips[i];
@@ -633,7 +879,7 @@ function buildStudioExportJob(opts) {
     if (hasVoice) voiceIdx = nextInputIdx++;
     if (hasBgm) bgmIdx = nextInputIdx++;
 
-    if (!opts.muteOriginal && origVol > 0.01 && !opts.replaceOriginalAudio) {
+    if (useOrigAudio) {
       const af = [];
       if (spd && spd !== 1 && spd >= 0.5 && spd <= 2) af.push(`atempo=${spd}`);
       af.push(`volume=${origVol.toFixed(2)}`);
@@ -659,7 +905,7 @@ function buildStudioExportJob(opts) {
     }
   } else {
     if (vf.length) args.push('-vf', vf.join(','));
-    if (opts.muteOriginal || origVol <= 0.01) {
+    if (opts.muteOriginal || origVol <= 0.01 || !srcInfo.hasAudio) {
       args.push('-an');
     } else {
       const af = [];
@@ -672,19 +918,205 @@ function buildStudioExportJob(opts) {
   const useGpu = isNvencAvailable();
   const cpuTail = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-c:a', 'aac', '-b:a', '192k', '-pix_fmt', 'yuv420p', '-movflags', '+faststart'];
   const gpuTail = ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '23', '-b:v', '0', '-c:a', 'aac', '-b:a', '192k', '-pix_fmt', 'yuv420p', '-movflags', '+faststart'];
-  const targetDurationSec = hasMultiClips
+  const targetDurationSec = outDurationSec || (hasMultiClips
     ? validClips.reduce((s, c) => s + Math.max(0, c.endSec - c.startSec), 0)
-    : 0;
+    : trimWindow.durationSec);
 
   return runFfmpegJob({
     action: 'studio_export',
     inputPath,
-    outputName: `${base}_studio_${stamp}.mp4`,
+    outputName: studioOutputName(base, stamp, opts.outputSuffix),
     args: [...args, ...(useGpu ? gpuTail : cpuTail)],
     encoder: useGpu ? 'RTX NVENC GPU (h264_nvenc)' : 'CPU libx264 (veryfast)',
     fallbackCpuArgs: useGpu ? [...args, ...cpuTail] : null,
     targetDurationSec,
+    batchId: opts.batchId || null,
   });
+}
+
+// ---------- Editor document -> studio_export options (shared by single & batch export) ----------
+
+/** Initial values of every editable EditorView field that affects an export (docState names). */
+const EDITOR_DOC_DEFAULTS = Object.freeze({
+  voiceoverFile: '',
+  bgmFile: '',
+  subtitleFile: '',
+  subtitleCues: [],
+  videoClips: [],
+  trimStart: 0,
+  trimEnd: 0,
+  subFontName: 'Arial',
+  subFontSize: 30,
+  subLineHeight: 1.25,
+  subColor: '#ffffff',
+  subOutline: '#000000',
+  subBg: 'transparent',
+  subPresetId: 'clean_white',
+  subMarginV: 44,
+  resolution: '1920x1080',
+  aspectFill: 'fit',
+  cropPreset: 'none',
+  filterPreset: 'none',
+  brightness: 0,
+  contrast: 1,
+  saturation: 1,
+  effectPreset: 'none',
+  transitionPreset: 'none',
+  watermarkOn: false,
+  watermarkText: 'N3ON STUDIO',
+  wmConfig: null,
+  removeWmOn: false,
+  removeWmBoxes: [],
+  cheSubOn: false,
+  cheSubY: 78,
+  cheSubH: 15,
+  overlayText: '',
+  overlayFontSize: 40,
+  overlayColor: '#ffffff',
+  overlayY: 14,
+  muteOriginal: false,
+  replaceOrigAudio: false,
+  voiceVolume: 1.25,
+  bgmVolume: 0.22,
+  speed: 1,
+  volume: 1,
+  opacity: 1,
+  scale: 1,
+  rotate: 0,
+  posX: 0.5,
+  posY: 0.5,
+});
+
+function secToHMS(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+/**
+ * Maps the editor document (EditorView `docState` field names, any subset) to `studio_export`
+ * options — the single mapping used by both "Xuất video" and batch export.
+ * ctx: { inputPath, voiceLayerOff (dub layer muted/hidden), subLayerHidden, durationSec, outputSuffix, batchId }
+ */
+function buildStudioExportOpts(docIn = {}, ctx = {}) {
+  const doc = { ...EDITOR_DOC_DEFAULTS };
+  for (const [k, v] of Object.entries(docIn || {})) {
+    if (v !== undefined && v !== null && k in EDITOR_DOC_DEFAULTS) doc[k] = v;
+  }
+  const n = (v, d) => (v !== '' && v !== null && Number.isFinite(Number(v)) ? Number(v) : d);
+  const wmConfig = doc.wmConfig && typeof doc.wmConfig === 'object' ? doc.wmConfig : null;
+  const clips = Array.isArray(doc.videoClips) ? doc.videoClips : [];
+  const cues = Array.isArray(doc.subtitleCues) ? doc.subtitleCues : [];
+  const duration = n(ctx.durationSec, 0);
+  const trimStart = n(doc.trimStart, 0);
+  const trimEnd = n(doc.trimEnd, 0);
+  const voiceOn = !ctx.voiceLayerOff && Boolean(doc.voiceoverFile);
+  const subVisible = !ctx.subLayerHidden;
+  const volume = n(doc.volume, 1);
+  const clipsChanged =
+    clips.length > 1 ||
+    (clips.length === 1 && (n(clips[0].startSec, 0) > 0.2 || n(clips[0].endSec, 0) < duration - 0.5));
+
+  return {
+    action: 'studio_export',
+    inputPath: ctx.inputPath,
+    resolution: String(doc.resolution),
+    aspectFill: doc.aspectFill,
+    cropPreset: doc.cropPreset,
+    filterPreset: doc.filterPreset,
+    brightness: n(doc.brightness, 0),
+    contrast: n(doc.contrast, 1),
+    saturation: n(doc.saturation, 1),
+    effectPreset: doc.effectPreset,
+    transitionPreset: doc.transitionPreset,
+    watermarkOn: Boolean(wmConfig?.enabled) || Boolean(doc.watermarkOn),
+    watermarkText: (wmConfig && wmConfig.text) || (doc.watermarkOn ? doc.watermarkText : ''),
+    watermarkConfig: wmConfig || undefined,
+    removeWatermarkOn: Boolean(doc.removeWmOn),
+    removeWatermarks: doc.removeWmOn && Array.isArray(doc.removeWmBoxes) ? doc.removeWmBoxes : [],
+    cheSub: Boolean(doc.cheSubOn),
+    cheSubRect: { x: 4, y: n(doc.cheSubY, 78), w: 92, h: n(doc.cheSubH, 15) },
+    overlayText: String(doc.overlayText || ''),
+    overlayFontSize: n(doc.overlayFontSize, 40),
+    overlayColor: doc.overlayColor,
+    overlayY: n(doc.overlayY, 14),
+    startTime: clips.length > 1 ? undefined : trimStart > 0 ? secToHMS(trimStart) : undefined,
+    endTime: clips.length > 1 ? undefined : trimEnd > trimStart ? secToHMS(trimEnd) : undefined,
+    videoClips: clipsChanged ? clips.map((c) => ({ startSec: n(c.startSec, 0), endSec: n(c.endSec, 0) })) : undefined,
+    speed: n(doc.speed, 1),
+    // Original audio ducks under the dub unless the dub replaces it entirely.
+    volume: voiceOn && !doc.replaceOrigAudio ? Math.min(volume, 0.28) : volume,
+    opacity: n(doc.opacity, 1),
+    scale: n(doc.scale, 1),
+    rotate: n(doc.rotate, 0),
+    posX: n(doc.posX, 0.5),
+    posY: n(doc.posY, 0.5),
+    muteOriginal: Boolean(doc.muteOriginal),
+    replaceOriginalAudio: Boolean(doc.replaceOrigAudio),
+    voiceoverPath: voiceOn ? doc.voiceoverFile : undefined,
+    bgmPath: doc.bgmFile || undefined,
+    voiceVolume: n(doc.voiceVolume, 1.25),
+    bgmVolume: n(doc.bgmVolume, 0.22),
+    subtitlePath: subVisible && cues.length === 0 && doc.subtitleFile ? doc.subtitleFile : undefined,
+    subtitleCues: subVisible && cues.length > 0 ? cues : undefined,
+    subtitleStyle: {
+      fontName: doc.subFontName,
+      fontSize: n(doc.subFontSize, 30),
+      fontColor: doc.subColor,
+      outlineColor: doc.subOutline,
+      marginV: n(doc.subMarginV, 44),
+    },
+    outputSuffix: ctx.outputSuffix || undefined,
+    batchId: ctx.batchId || undefined,
+  };
+}
+
+/** Export one video from an editor document (the "Xuất video" button). */
+function startDocExport({ inputPath, doc, flags = {}, outputSuffix } = {}) {
+  return startEdit(
+    buildStudioExportOpts(doc, {
+      inputPath,
+      voiceLayerOff: Boolean(flags.voiceLayerOff),
+      subLayerHidden: Boolean(flags.subLayerHidden),
+      durationSec: Number(flags.durationSec) || 0,
+      outputSuffix,
+    })
+  );
+}
+
+// Fields tied to one specific video: never carried over to the other files of a batch.
+const MEDIA_SPECIFIC_FIELDS = ['selectedFile', 'voiceoverFile', 'bgmFile', 'subtitleFile', 'subtitleCues', 'videoClips', 'trimStart', 'trimEnd'];
+
+/**
+ * Queue one studio_export per video with the same look (`values` = export-related doc fields,
+ * e.g. a preset). items: [{ inputPath, outputSuffix? }] or plain paths. A file that fails
+ * validation is reported in `errors` and never blocks the rest of the batch.
+ */
+function startBatchExport({ items = [], values = {}, outputSuffix = '' } = {}) {
+  if (!Array.isArray(items) || items.length === 0) throw new Error('Chưa chọn video nào để xuất hàng loạt.');
+  if (items.length > 200) throw new Error('Tối đa 200 video mỗi lượt xuất hàng loạt.');
+  const look = { ...(values || {}) };
+  for (const k of MEDIA_SPECIFIC_FIELDS) delete look[k];
+  const batchId = `batch_${crypto.randomBytes(4).toString('hex')}`;
+  const jobs = [];
+  const errors = [];
+  const seen = new Set();
+  for (const raw of items) {
+    const item = typeof raw === 'string' ? { inputPath: raw } : raw || {};
+    const inputPath = String(item.inputPath || '');
+    if (!inputPath || seen.has(inputPath)) continue;
+    seen.add(inputPath);
+    try {
+      const own = item.outputSuffix;
+      const suffix = own !== undefined && own !== null && String(own).trim() !== '' ? own : outputSuffix;
+      jobs.push(startEdit(buildStudioExportOpts(look, { inputPath, outputSuffix: suffix, batchId })));
+    } catch (err) {
+      errors.push({ inputPath, error: err.message });
+    }
+  }
+  return { batchId, jobs, errors };
 }
 
 function startEdit(opts = {}) {
@@ -696,12 +1128,10 @@ function startEdit(opts = {}) {
   const stamp = Date.now().toString().slice(-5);
 
   if (action === 'trim') {
-    const args = [];
-    if (startTime) args.push('-ss', String(startTime));
-    args.push('-i', inputPath);
-    if (endTime) args.push('-to', String(endTime));
+    const win = buildTrimArgs(startTime, endTime);
+    const args = [...win.before, '-i', inputPath, ...win.after];
     args.push('-c:v', 'libx264', '-c:a', 'aac', '-preset', 'fast');
-    return runFfmpegJob({ action, inputPath, outputName: `${base}_trim_${stamp}.mp4`, args });
+    return runFfmpegJob({ action, inputPath, outputName: `${base}_trim_${stamp}.mp4`, args, targetDurationSec: win.durationSec });
   }
 
   if (action === 'extract_audio') {
@@ -836,7 +1266,9 @@ function loadProjectState(projectId) {
 }
 
 function listEditorJobs() {
-  return Array.from(editorJobs.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return Array.from(editorJobs.values())
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .map(serializeEditorJob);
 }
 
 function listExports() {
@@ -943,8 +1375,14 @@ function listLibraryAssets() {
   };
 }
 
+restoreEditorJobs();
+
 module.exports = {
   probeMedia,
+  cancelEditorJob,
+  retryEditorJob,
+  removeEditorJob,
+  serializeEditorJob,
   getVideoThumbnail,
   getVideoFilmstrip,
   startEdit,
@@ -957,4 +1395,8 @@ module.exports = {
   listBuiltInSfx,
   listLibraryAssets,
   getExportsDir,
+  EDITOR_DOC_DEFAULTS,
+  buildStudioExportOpts,
+  startDocExport,
+  startBatchExport,
 };
