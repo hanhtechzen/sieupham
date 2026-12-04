@@ -29,6 +29,7 @@ function summary(v: PresetValues) {
   if (v.cheSubOn === true) parts.push('Che sub');
   const wm = v.wmConfig as { enabled?: boolean; text?: string } | undefined;
   if (wm?.enabled && wm.text) parts.push(`WM "${wm.text}"`);
+  if (v.antiReup === true) parts.push(`Anti-Reup (${String(v.antiReupLevel || 'standard')})`);
   if (typeof v.speed === 'number' && v.speed !== 1) parts.push(`${v.speed}x`);
   return parts.join(' • ') || 'Không có thông số';
 }

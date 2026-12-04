@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Scissors, Play, Square, RotateCcw, Trash2, Film, Sparkles, Image as ImageIcon, Clock } from 'lucide-react';
+import { Scissors, Play, Square, RotateCcw, Trash2, Film, Sparkles, Image as ImageIcon, Clock, Zap, ShieldCheck } from 'lucide-react';
 import { api, DownloadedFile } from '../api';
 import { shortsApi, ShortsCandidate, ShortsJobDetail, ShortsJobSummary } from '../api/shorts';
 import { ShortsMetadataPanel } from './ShortsMetadataPanel';
+import { OneClickFactoryPanel } from './OneClickFactoryPanel';
 import { fmtTime, VideoPicker } from './ShortsShared';
 
 const STATUS_LABEL: Record<string, string> = {
@@ -227,6 +228,8 @@ function AutoShortsPanel({ videos, reloadVideos, filePath, setFilePath }: { vide
   const [aspectFill, setAspectFill] = useState<'blur_bg' | 'fill' | 'fit'>('blur_bg');
   const [burnSubtitles, setBurnSubtitles] = useState(true);
   const [overlayTitle, setOverlayTitle] = useState(true);
+  const [cheSub, setCheSub] = useState(true);
+  const [antiReup, setAntiReup] = useState(true);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
@@ -354,6 +357,9 @@ function AutoShortsPanel({ videos, reloadVideos, filePath, setFilePath }: { vide
         aspectFill,
         burnSubtitles,
         overlayTitle,
+        cheSub,
+        antiReup,
+        antiReupLevel: 'standard',
       });
       setMsg(
         `Đã gửi ${r.exports.length} clip vào hàng đợi render 9:16${burnSubtitles && !r.subtitles ? ' (không có lời thoại nên không chèn phụ đề)' : ''}. Theo dõi tiến độ bên dưới hoặc ở bảng Tác vụ.`
@@ -605,6 +611,14 @@ function AutoShortsPanel({ videos, reloadVideos, filePath, setFilePath }: { vide
                       <input type="checkbox" checked={overlayTitle} onChange={(e) => setOverlayTitle(e.target.checked)} />
                       Chèn tiêu đề hook lên đầu video
                     </label>
+                    <label className="row" style={{ cursor: 'pointer' }}>
+                      <input type="checkbox" checked={cheSub} onChange={(e) => setCheSub(e.target.checked)} />
+                      Che Sub gốc
+                    </label>
+                    <label className="row" style={{ cursor: 'pointer', fontWeight: 600 }}>
+                      <input type="checkbox" checked={antiReup} onChange={(e) => setAntiReup(e.target.checked)} />
+                      <ShieldCheck size={13} color="#a78bfa" /> Anti-Reup Pro
+                    </label>
                   </div>
                   <div className="row">
                     <button className="btn btn-export" disabled={busy || selected.size === 0} onClick={doExport}>
@@ -651,7 +665,7 @@ function AutoShortsPanel({ videos, reloadVideos, filePath, setFilePath }: { vide
 }
 
 export function ShortsView() {
-  const [tab, setTab] = useState<'shorts' | 'meta'>('shorts');
+  const [tab, setTab] = useState<'factory' | 'shorts' | 'meta'>('factory');
   const { videos, reload } = useVideoList();
   const [filePath, setFilePath] = useState('');
 
@@ -661,29 +675,36 @@ export function ShortsView() {
 
   return (
     <div className="module-fill">
-      <div className="module-breadcrumb">Auto Shorts</div>
+      <div className="module-breadcrumb">Auto Shorts • Xưởng 1-Click All-in-One</div>
       <div className="page-header">
         <div className="row" style={{ gap: 12 }}>
           <div className="hero-icon orange">
-            <Scissors size={20} />
+            <Zap size={20} />
           </div>
           <div>
-            <h1 className="page-title">Auto Shorts & Tiêu đề / Thumbnail</h1>
-            <p className="page-desc">Tự tìm các đoạn hay trong video dài để cắt thành Shorts / Reels / TikTok 9:16, và gợi ý tiêu đề, mô tả, hashtag cùng thumbnail.</p>
+            <h1 className="page-title">Xưởng 1-Click Shorts, Anti-Reup & Bộ Kit 15 Bước A–Z</h1>
+            <p className="page-desc">
+              Đẩy 1 video vào → tự cắt đoạn cao trào 9:16, lồng tiếng ES / PT-BR, che sub gốc, đóng Anti-Reup Pro, đổi tên file SEO, vẽ Thumbnail và xuất trọn bộ 15 Bước YouTube A–Z.
+            </p>
           </div>
         </div>
       </div>
 
       <div className="row" style={{ gap: 6 }}>
+        <button className={`btn ${tab === 'factory' ? 'btn-active-tab' : ''}`} onClick={() => setTab('factory')}>
+          <Zap size={14} /> Xưởng 1-Click All-in-One
+        </button>
         <button className={`btn ${tab === 'shorts' ? 'btn-active-tab' : ''}`} onClick={() => setTab('shorts')}>
-          <Scissors size={14} /> Tự cắt Shorts
+          <Scissors size={14} /> Tự cắt Shorts (Chọn tay)
         </button>
         <button className={`btn ${tab === 'meta' ? 'btn-active-tab' : ''}`} onClick={() => setTab('meta')}>
-          <ImageIcon size={14} /> Tiêu đề & Thumbnail
+          <ImageIcon size={14} /> Bộ Kit 15 Bước & Thumbnail lẻ
         </button>
       </div>
 
-      {tab === 'shorts' ? (
+      {tab === 'factory' ? (
+        <OneClickFactoryPanel videos={videos} reloadVideos={reload} filePath={filePath} setFilePath={setFilePath} />
+      ) : tab === 'shorts' ? (
         <AutoShortsPanel videos={videos} reloadVideos={reload} filePath={filePath} setFilePath={setFilePath} />
       ) : (
         <ShortsMetadataPanel videos={videos} reloadVideos={reload} filePath={filePath} setFilePath={setFilePath} />

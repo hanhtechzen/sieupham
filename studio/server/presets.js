@@ -46,10 +46,15 @@ const PRESET_FIELDS = {
   bgmVolume: 'number',
   volume: 'number',
   speed: 'number',
+  antiReup: 'boolean',
+  antiReupLevel: 'string',
+  antiReupCut: 'boolean',
+  antiReupAudio: 'boolean',
 };
 
 const ENUMS = {
   aspectFill: ['fit', 'fill', 'blur_bg'],
+  antiReupLevel: ['light', 'standard', 'aggressive'],
   resolution: null, // validated by pattern below
 };
 
@@ -71,6 +76,7 @@ function pickPresetValues(values) {
     }
   }
   if (out.aspectFill && !ENUMS.aspectFill.includes(out.aspectFill)) delete out.aspectFill;
+  if (out.antiReupLevel && !ENUMS.antiReupLevel.includes(out.antiReupLevel)) delete out.antiReupLevel;
   if (out.resolution && !/^\d{3,4}x\d{3,4}$/.test(out.resolution)) delete out.resolution;
   return out;
 }
@@ -123,6 +129,20 @@ const BUILT_IN_PRESETS = [
       subFontName: 'Arial', subFontSize: 30, subLineHeight: 1.25, subColor: '#ffe500', subOutline: '#000000',
       subBg: 'rgba(0,0,0,0.68)', subPresetId: 'yellow_box', subMarginV: 44, overlayFontSize: 40, overlayColor: '#ffffff', overlayY: 14,
       muteOriginal: false, replaceOrigAudio: false, voiceVolume: 1.25, bgmVolume: 0.22, speed: 1, volume: 1,
+    },
+  },
+  {
+    id: 'builtin_antireup_pro',
+    name: 'Anti-Reup Pro • Chống trùng lặp sâu',
+    description: '9:16 nền mờ, zoom quỹ đạo động, lật gương, xoay & lệch tốc độ ngẫu nhiên mỗi bản xuất, xóa sạch metadata + đổi vân tay âm.',
+    values: {
+      resolution: '1080x1920', aspectFill: 'blur_bg', cropPreset: 'none', filterPreset: 'cinema',
+      brightness: 0, contrast: 1.06, saturation: 1.08, effectPreset: 'none', transitionPreset: 'fade_in_out',
+      cheSubOn: true, cheSubY: 80, cheSubH: 14,
+      subFontName: 'Arial', subFontSize: 34, subLineHeight: 1.25, subColor: '#fde047', subOutline: '#000000',
+      subBg: 'transparent', subPresetId: 'gold_glow', subMarginV: 110, overlayFontSize: 48, overlayColor: '#ffffff', overlayY: 10,
+      muteOriginal: false, replaceOrigAudio: false, voiceVolume: 1.3, bgmVolume: 0.22, speed: 1, volume: 1,
+      antiReup: true, antiReupLevel: 'standard', antiReupCut: false, antiReupAudio: true,
     },
   },
 ].map((p) => ({ ...p, builtIn: true, createdAt: null, updatedAt: null }));

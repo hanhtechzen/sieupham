@@ -682,18 +682,208 @@ function studioOutputName(base, stamp, suffix) {
   return `${base}${sfx}_${stamp}.mp4`;
 }
 
+function randRange(lo, hi) {
+  return lo + Math.random() * (hi - lo);
+}
+
+function randSigned(lo, hi) {
+  const mag = randRange(lo, hi);
+  return Math.random() < 0.5 ? -mag : mag;
+}
+
+function toEven(n) {
+  return Math.max(2, Math.round(Number(n || 2) / 2) * 2);
+}
+
+function secToAssInputTc(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const ms = Math.round(s * 1000);
+  const h = Math.floor(ms / 3600000);
+  const m = Math.floor((ms % 3600000) / 60000);
+  const r = Math.floor((ms % 60000) / 1000);
+  const rem = ms % 1000;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')},${String(rem).padStart(3, '0')}`;
+}
+
+function secToAssEventTc(sec) {
+  const cs = Math.round(Math.max(0, Number(sec) || 0) * 100);
+  const h = Math.floor(cs / 360000);
+  const m = Math.floor((cs % 360000) / 6000);
+  const s = Math.floor((cs % 6000) / 100);
+  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs % 100).padStart(2, '0')}`;
+}
+
+function warpMicroCutSec(sec, period, keep) {
+  const t = Math.max(0, Number(sec) || 0);
+  const cycles = Math.floor(t / period);
+  const rem = t - cycles * period;
+  return cycles * keep + Math.min(rem, keep);
+}
+
+/**
+ * Builds randomized per-job spatio-temporal & spectral anti-duplicate parameters so every single
+ * export (including each file in a batch export) produces a unique bitstream, container hash,
+ * pixel trajectory, timeline cadence and audio constellation.
+ */
+function buildAntiReupPlan(opts, { hasVoice = false } = {}) {
+  if (!opts.antiReup) return null;
+  const level = ['light', 'standard', 'aggressive'].includes(opts.antiReupLevel) ? opts.antiReupLevel : 'standard';
+  const presets = {
+    light: {
+      overscan: randRange(1.045, 1.065),
+      panAmp: 0.32,
+      rotJitter: randSigned(0.55, 0.90),
+      speedJitter: randRange(1.020, 1.040),
+      hueShift: randSigned(1.4, 2.8),
+      satMult: 1.03,
+      grain: 3,
+      autoFlip: false,
+      vignette: false,
+    },
+    standard: {
+      overscan: randRange(1.075, 1.105),
+      panAmp: 0.36,
+      rotJitter: randSigned(0.85, 1.35),
+      speedJitter: randRange(1.035, 1.065),
+      hueShift: randSigned(2.2, 4.2),
+      satMult: 1.05,
+      grain: 5,
+      autoFlip: true,
+      vignette: false,
+    },
+    aggressive: {
+      overscan: randRange(1.105, 1.135),
+      panAmp: 0.40,
+      rotJitter: randSigned(1.15, 1.65),
+      speedJitter: randRange(1.050, 1.085),
+      hueShift: randSigned(3.0, 5.4),
+      satMult: 1.06,
+      grain: 7,
+      autoFlip: true,
+      vignette: true,
+    },
+  };
+  const cfg = presets[level];
+  const rawSpd = Number(opts.speed || 1);
+  const baseSpd = rawSpd >= 0.5 && rawSpd <= 2 ? rawSpd : 1;
+  const effSpeed = Math.abs(baseSpd - 1) < 0.005
+    ? Number(cfg.speedJitter.toFixed(4))
+    : Number(Math.max(0.5, Math.min(2.0, baseSpd * randRange(0.988, 1.018))).toFixed(4));
+
+  // Micro jump-cut drops ~110ms every ~3.9s to break temporal frame-sequence matching (disabled when a
+  // pre-recorded voiceover track is attached so spoken TTS syllables are never clipped mid-word).
+  const wantCut = opts.antiReupCut !== undefined ? Boolean(opts.antiReupCut) : level === 'aggressive';
+  const useMicroCut = wantCut && !hasVoice;
+  const cutPeriod = Number(randRange(3.65, 4.25).toFixed(2));
+  const cutKeep = Number((cutPeriod - 0.11).toFixed(2));
+
+  // Pitch shift ratio (±0.35..0.55 semitones) compensated by atempo so duration stays exact.
+  const pitchRatio = Math.random() < 0.5 ? randRange(1.018, 1.032) : randRange(0.969, 0.982);
+  const bitrates = ['184k', '192k', '196k', '200k'];
+
+  return {
+    level,
+    effSpeed,
+    overscan: Number(cfg.overscan.toFixed(4)),
+    panAmp: cfg.panAmp,
+    phi: Number(randRange(0.2, 6.08).toFixed(2)),
+    rotJitter: Number(cfg.rotJitter.toFixed(2)),
+    hueShift: Number(cfg.hueShift.toFixed(2)),
+    satMult: cfg.satMult,
+    grain: cfg.grain,
+    autoFlip: cfg.autoFlip,
+    vignette: cfg.vignette,
+    useMicroCut,
+    cutPeriod,
+    cutKeep,
+    audioShift: opts.antiReupAudio !== false,
+    pitchRatio: Number(pitchRatio.toFixed(4)),
+    gop: Math.floor(randRange(48, 73)),
+    crf: Math.floor(randRange(21, 24)),
+    audioBitrate: bitrates[Math.floor(Math.random() * bitrates.length)],
+    nonce: crypto.randomBytes(5).toString('hex'),
+  };
+}
+
 function buildStudioExportJob(opts) {
   const inputPath = opts.inputPath;
   const base = path.parse(inputPath).name.replace(/[^\w\-\s]/g, '').slice(0, 60) || 'video';
   const stamp = Date.now().toString().slice(-5);
+  const hasVoice = Boolean(opts.voiceoverPath && fs.existsSync(opts.voiceoverPath));
+  const hasBgm = Boolean(opts.bgmPath && fs.existsSync(opts.bgmPath));
+  const antiPlan = buildAntiReupPlan(opts, { hasVoice });
 
   // Optional inline styled subtitle cues -> auto-generate .ass so styled text (yellow/cyan/font/outline) burns directly!
   let effectiveSubPath = opts.subtitlePath;
-  if (!effectiveSubPath && Array.isArray(opts.subtitleCues) && opts.subtitleCues.length > 0) {
+  if (antiPlan && effectiveSubPath && /\.srt$/i.test(effectiveSubPath) && fs.existsSync(effectiveSubPath)) {
+    try {
+      const rawSrt = fs.readFileSync(effectiveSubPath, 'utf8');
+      const warpedSrt = rawSrt.replace(
+        /^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})(.*)$/gm,
+        (_m, h1, m1, s1, ms1, h2, m2, s2, ms2, rest) => {
+          const st0 = Number(h1) * 3600 + Number(m1) * 60 + Number(s1) + Number(String(ms1).padEnd(3, '0')) / 1000;
+          const et0 = Number(h2) * 3600 + Number(m2) * 60 + Number(s2) + Number(String(ms2).padEnd(3, '0')) / 1000;
+          const st1 = antiPlan.useMicroCut ? warpMicroCutSec(st0, antiPlan.cutPeriod, antiPlan.cutKeep) : st0;
+          const et1 = antiPlan.useMicroCut ? warpMicroCutSec(et0, antiPlan.cutPeriod, antiPlan.cutKeep) : et0;
+          const ws = secToAssInputTc(st1 / antiPlan.effSpeed);
+          const we = secToAssInputTc(Math.max(st1 / antiPlan.effSpeed + 0.3, et1 / antiPlan.effSpeed));
+          return `${ws} --> ${we}${rest || ''}`;
+        }
+      );
+      const outDir = getExportsDir();
+      ensureDir(outDir);
+      const warpedPath = path.join(outDir, `studio_sub_warp_${stamp}.srt`);
+      fs.writeFileSync(warpedPath, warpedSrt, 'utf8');
+      effectiveSubPath = warpedPath;
+    } catch {
+      // fallback to original subtitle file if read fails
+    }
+  } else if (antiPlan && effectiveSubPath && /\.ass$/i.test(effectiveSubPath) && fs.existsSync(effectiveSubPath)) {
+    try {
+      const rawAss = fs.readFileSync(effectiveSubPath, 'utf8');
+      const warpedAss = rawAss.replace(
+        /^(Dialogue:\s*\d+,)(\d+):(\d{2}):(\d{2})[.](\d{2}),(\d+):(\d{2}):(\d{2})[.](\d{2})(,.*)$/gm,
+        (_m, prefix, h1, m1, s1, cs1, h2, m2, s2, cs2, tail) => {
+          const st0 = Number(h1) * 3600 + Number(m1) * 60 + Number(s1) + Number(cs1) / 100;
+          const et0 = Number(h2) * 3600 + Number(m2) * 60 + Number(s2) + Number(cs2) / 100;
+          const st1 = antiPlan.useMicroCut ? warpMicroCutSec(st0, antiPlan.cutPeriod, antiPlan.cutKeep) : st0;
+          const et1 = antiPlan.useMicroCut ? warpMicroCutSec(et0, antiPlan.cutPeriod, antiPlan.cutKeep) : et0;
+          const ws = secToAssEventTc(st1 / antiPlan.effSpeed);
+          const we = secToAssEventTc(Math.max(st1 / antiPlan.effSpeed + 0.25, et1 / antiPlan.effSpeed));
+          return `${prefix}${ws},${we}${tail}`;
+        }
+      );
+      const outDir = getExportsDir();
+      ensureDir(outDir);
+      const warpedPath = path.join(outDir, `studio_sub_warp_${stamp}.ass`);
+      fs.writeFileSync(warpedPath, warpedAss, 'utf8');
+      effectiveSubPath = warpedPath;
+    } catch {
+      // fallback to original ass file
+    }
+  } else if (!effectiveSubPath && Array.isArray(opts.subtitleCues) && opts.subtitleCues.length > 0) {
     const st = opts.subtitleStyle || {};
+    const mappedCues = opts.subtitleCues.map((c) => {
+      const rawStart = timeToSec(c.startSec !== undefined ? c.startSec : c.startTc || c.start);
+      const rawEnd = timeToSec(c.endSec !== undefined ? c.endSec : c.endTc || c.end);
+      if (antiPlan && Number.isFinite(rawStart) && Number.isFinite(rawEnd)) {
+        const s1 = antiPlan.useMicroCut ? warpMicroCutSec(rawStart, antiPlan.cutPeriod, antiPlan.cutKeep) : rawStart;
+        const e1 = antiPlan.useMicroCut ? warpMicroCutSec(rawEnd, antiPlan.cutPeriod, antiPlan.cutKeep) : rawEnd;
+        return {
+          start: secToAssInputTc(s1 / antiPlan.effSpeed),
+          end: secToAssInputTc(Math.max(s1 / antiPlan.effSpeed + 0.35, e1 / antiPlan.effSpeed)),
+          text: c.text,
+        };
+      }
+      return {
+        start: c.startTc || c.start || (Number.isFinite(rawStart) ? secToAssInputTc(rawStart) : '00:00:00,000'),
+        end: c.endTc || c.end || (Number.isFinite(rawEnd) ? secToAssInputTc(rawEnd) : '00:00:01,000'),
+        text: c.text,
+      };
+    });
     const savedAss = saveAssSubtitle({
       filename: `studio_sub_${stamp}.ass`,
-      cues: opts.subtitleCues.map((c) => ({ start: c.startTc || c.start, end: c.endTc || c.end, text: c.text })),
+      cues: mappedCues,
       fontSize: Number(st.fontSize || 24),
       fontColor: st.fontColor || '#ffffff',
       outlineColor: st.outlineColor || '#000000',
@@ -721,8 +911,6 @@ function buildStudioExportJob(opts) {
   args.push(...trimWindow.before, '-i', inputPath, ...trimWindow.after);
   const srcInfo = probeSourceSync(inputPath);
 
-  const hasVoice = Boolean(opts.voiceoverPath && fs.existsSync(opts.voiceoverPath));
-  const hasBgm = Boolean(opts.bgmPath && fs.existsSync(opts.bgmPath));
   if (hasVoice) args.push('-i', opts.voiceoverPath);
   if (hasBgm) args.push('-i', opts.bgmPath);
 
@@ -778,10 +966,14 @@ function buildStudioExportJob(opts) {
     cheSubFilter = chain.join(';');
   }
 
-  // 3. Transform: rotate + scale + aspect fill/fit/blur_bg
-  const rotDeg = Number(opts.rotate || 0);
-  if (rotDeg && Math.abs(rotDeg) > 0.5) {
+  // 3. Transform: rotate + scale + aspect fill/fit/blur_bg (+ Anti-Reup spatio-temporal perturbation)
+  const rawRot = Number(opts.rotate || 0);
+  const rotDeg = antiPlan && Math.abs(rawRot) < 0.05 ? antiPlan.rotJitter : rawRot;
+  if (rotDeg && Math.abs(rotDeg) > 0.4) {
     vf.push(`rotate=${((rotDeg * Math.PI) / 180).toFixed(4)}:fillcolor=black@1`);
+  }
+  if (antiPlan?.autoFlip && opts.effectPreset !== 'mirror_h' && opts.effectPreset !== 'mirror_v') {
+    vf.push('hflip');
   }
 
   const zoomScale = Math.max(0.5, Math.min(2.0, Number(opts.scale || 1)));
@@ -796,12 +988,14 @@ function buildStudioExportJob(opts) {
         .map((c) => ({ startSec: Math.max(0, Number(c.startSec) || 0), endSec: Math.max(0, Number(c.endSec) || 0) }))
         .filter((c) => c.endSec > c.startSec + 0.15)
     : [];
-  const speedFactor = Number(opts.speed || 1) >= 0.5 && Number(opts.speed || 1) <= 2 ? Number(opts.speed || 1) : 1;
+  const rawSpeedFactor = Number(opts.speed || 1) >= 0.5 && Number(opts.speed || 1) <= 2 ? Number(opts.speed || 1) : 1;
+  const speedFactor = antiPlan ? antiPlan.effSpeed : rawSpeedFactor;
+  const cutRatio = antiPlan?.useMicroCut ? antiPlan.cutKeep / antiPlan.cutPeriod : 1;
   const startSec = Math.max(0, timeToSec(opts.startTime) || 0);
   const sourceSpanSec = plannedClips.length
     ? plannedClips.reduce((sum, c) => sum + (c.endSec - c.startSec), 0)
     : trimWindow.durationSec || (srcInfo.duration ? Math.max(0, srcInfo.duration - startSec) : 0);
-  const outDurationSec = sourceSpanSec / speedFactor;
+  const outDurationSec = (sourceSpanSec * cutRatio) / speedFactor;
   // fade_in_out: fade in at 0 and fade out over the last 0.6s (needs the output length).
   const fadeFilters = () => {
     if (opts.transitionPreset !== 'fade_in_out') return [];
@@ -810,9 +1004,32 @@ function buildStudioExportJob(opts) {
     return out;
   };
   const opacityVal = Number(opts.opacity !== undefined ? opts.opacity : 1);
+  // Optional: show the overlay title only for the first N seconds (hook banner on long videos).
+  const overlayDur = Number(opts.overlayDurationSec) || 0;
+  const overlayEnable = overlayDur > 0 ? `:enable='lt(t,${overlayDur.toFixed(2)})'` : '';
   const opacityFilter = opacityVal < 0.99 && opacityVal >= 0.1
     ? `eq=brightness=${((opacityVal - 1) * 0.5).toFixed(2)}:contrast=${opacityVal.toFixed(2)}`
     : '';
+  const antiVisualFilters = antiPlan
+    ? [
+        `hue=h=${antiPlan.hueShift}:s=${antiPlan.satMult}`,
+        ...(opts.effectPreset !== 'film_grain' ? [`noise=alls=${antiPlan.grain}:allf=t`] : []),
+        ...(antiPlan.vignette && opts.effectPreset !== 'vignette' ? ['vignette=PI/6'] : []),
+      ]
+    : [];
+  const timeWarpFilters = () => {
+    if (antiPlan?.useMicroCut) {
+      return [
+        'fps=30',
+        `select=lt(mod(t\\,${antiPlan.cutPeriod.toFixed(2)})\\,${antiPlan.cutKeep.toFixed(2)})`,
+        `setpts=N/(${(30 * speedFactor).toFixed(4)}*TB)`,
+      ];
+    }
+    if (speedFactor && speedFactor !== 1 && speedFactor >= 0.5 && speedFactor <= 2) {
+      return [`setpts=${(1 / speedFactor).toFixed(4)}*PTS`];
+    }
+    return [];
+  };
 
   if (opts.aspectFill === 'blur_bg') {
     useComplexVideo = true;
@@ -823,10 +1040,8 @@ function buildStudioExportJob(opts) {
     if (manualEqFilter) postFilters.push(manualEqFilter);
     const ep = buildEffectPreset(opts.effectPreset);
     if (ep) postFilters.push(ep);
-    const spd = Number(opts.speed || 1);
-    if (spd && spd !== 1 && spd >= 0.5 && spd <= 2) {
-      postFilters.push(`setpts=${(1 / spd).toFixed(3)}*PTS`);
-    }
+    postFilters.push(...antiVisualFilters);
+    postFilters.push(...timeWarpFilters());
     postFilters.push(...fadeFilters());
     const fontPath = getWindowsFontPath();
     const fontOpt = fontPath ? `fontfile='${fontPath}':` : '';
@@ -837,7 +1052,7 @@ function buildStudioExportJob(opts) {
       const fsSz = Math.max(16, Math.min(96, Number(opts.overlayFontSize) || 40));
       const yPct = Math.max(5, Math.min(92, Number(opts.overlayY) || 15)) / 100;
       const col = (opts.overlayColor || '#ffffff').replace('#', '0x');
-      postFilters.push(`drawtext=${fontOpt}${txtOpt}:x=(w-text_w)/2:y=h*${yPct.toFixed(2)}:fontsize=${fsSz}:fontcolor=${col}:borderw=3:bordercolor=black`);
+      postFilters.push(`drawtext=${fontOpt}${txtOpt}:x=(w-text_w)/2:y=h*${yPct.toFixed(2)}:fontsize=${fsSz}:fontcolor=${col}:borderw=3:bordercolor=black${overlayEnable}`);
     }
     if (effectiveSubPath && fs.existsSync(effectiveSubPath)) {
       const subEsc = escapeFilterPath(effectiveSubPath);
@@ -846,13 +1061,24 @@ function buildStudioExportJob(opts) {
     }
     const postChain = postFilters.length ? `,${postFilters.join(',')}` : '';
     const chePrefix = cheSubFilter ? `${preChain ? `[0:v]${preChain.slice(0, -1)}[vpre];${cheSubFilter.replace('[0:v]', '[vpre]')}` : cheSubFilter};[vche]` : `[0:v]${preChain}`;
+    const fgOrbitChain = antiPlan
+      ? `,scale=trunc(iw*${antiPlan.overscan}/2)*2:trunc(ih*${antiPlan.overscan}/2)*2,crop=trunc(iw/${antiPlan.overscan}/2)*2:trunc(ih/${antiPlan.overscan}/2)*2:(iw-ow)*(0.5+${antiPlan.panAmp}*sin(t*0.57+${antiPlan.phi})):(ih-oh)*(0.5+${antiPlan.panAmp}*cos(t*0.43+${antiPlan.phi}))`
+      : '';
     videoFilterGraph =
       `${chePrefix}split=2[bg][fg];` +
       `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=22:4[bgb];` +
-      `[fg]scale=${Math.round(outW * zoomScale)}:${Math.round(outH * zoomScale)}:force_original_aspect_ratio=decrease${opacityFilter ? `,${opacityFilter}` : ''}[fgs];` +
+      `[fg]scale=${toEven(outW * zoomScale)}:${toEven(outH * zoomScale)}:force_original_aspect_ratio=decrease${fgOrbitChain}${opacityFilter ? `,${opacityFilter}` : ''}[fgs];` +
       `[bgb][fgs]overlay=(W-w)*${posX.toFixed(2)}:(H-h)*${posY.toFixed(2)}${postChain}[vout]`;
   } else {
-    if (opts.aspectFill === 'fill') {
+    if (antiPlan) {
+      const overW = toEven(outW * antiPlan.overscan * Math.max(1, zoomScale));
+      const overH = toEven(outH * antiPlan.overscan * Math.max(1, zoomScale));
+      vf.push(
+        `scale=${overW}:${overH}:force_original_aspect_ratio=increase`,
+        `crop=${overW}:${overH}`,
+        `crop=${outW}:${outH}:(iw-ow)*(0.5+${antiPlan.panAmp}*sin(t*0.57+${antiPlan.phi})):(ih-oh)*(0.5+${antiPlan.panAmp}*cos(t*0.43+${antiPlan.phi}))`
+      );
+    } else if (opts.aspectFill === 'fill') {
       vf.push(`scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH}`);
     } else {
       const scaledW = Math.round(outW * zoomScale);
@@ -871,11 +1097,8 @@ function buildStudioExportJob(opts) {
     if (manualEqFilter) vf.push(manualEqFilter);
     const ep = buildEffectPreset(opts.effectPreset);
     if (ep) vf.push(ep);
-
-    const spd = Number(opts.speed || 1);
-    if (spd && spd !== 1 && spd >= 0.5 && spd <= 2) {
-      vf.push(`setpts=${(1 / spd).toFixed(3)}*PTS`);
-    }
+    vf.push(...antiVisualFilters);
+    vf.push(...timeWarpFilters());
     vf.push(...fadeFilters());
 
     const fontPath = getWindowsFontPath();
@@ -889,7 +1112,7 @@ function buildStudioExportJob(opts) {
       const fsSz = Math.max(16, Math.min(96, Number(opts.overlayFontSize) || 40));
       const yPct = Math.max(5, Math.min(92, Number(opts.overlayY) || 15)) / 100;
       const col = (opts.overlayColor || '#ffffff').replace('#', '0x');
-      vf.push(`drawtext=${fontOpt}${txtOpt}:x=(w-text_w)/2:y=h*${yPct.toFixed(2)}:fontsize=${fsSz}:fontcolor=${col}:borderw=3:bordercolor=black`);
+      vf.push(`drawtext=${fontOpt}${txtOpt}:x=(w-text_w)/2:y=h*${yPct.toFixed(2)}:fontsize=${fsSz}:fontcolor=${col}:borderw=3:bordercolor=black${overlayEnable}`);
     }
 
     if (effectiveSubPath && fs.existsSync(effectiveSubPath)) {
@@ -912,11 +1135,40 @@ function buildStudioExportJob(opts) {
   const hasMultiClips = validClips.length > 0;
 
   // Audio mixing graph
-  const spd = Number(opts.speed || 1);
+  const spd = speedFactor;
   const origVol = opts.muteOriginal ? 0 : Number(opts.volume !== undefined ? opts.volume : 1);
   const voiceVol = Number(opts.voiceVolume !== undefined ? opts.voiceVolume : 1.0);
   const bgmVol = Number(opts.bgmVolume !== undefined ? opts.bgmVolume : 0.22);
   const useOrigAudio = srcInfo.hasAudio && !opts.muteOriginal && origVol > 0.01 && !opts.replaceOriginalAudio;
+
+  const buildOrigAudioFilters = (includeIdentityVol = false) => {
+    const af = [];
+    if (antiPlan?.useMicroCut) {
+      af.push(
+        'aresample=44100',
+        `aselect=lt(mod(t\\,${antiPlan.cutPeriod.toFixed(2)})\\,${antiPlan.cutKeep.toFixed(2)})`,
+        'asetpts=N/SR/TB'
+      );
+    }
+    if (antiPlan?.audioShift) {
+      const r = antiPlan.pitchRatio;
+      const compTempo = Math.max(0.5, Math.min(2.0, (spd || 1) / r));
+      af.push(
+        'highpass=f=55',
+        'lowpass=f=14800',
+        'equalizer=f=950:t=q:w=1.4:g=1.8',
+        `asetrate=44100*${r.toFixed(4)}`,
+        'aresample=44100',
+        `atempo=${compTempo.toFixed(4)}`
+      );
+    } else if (spd && spd !== 1 && spd >= 0.5 && spd <= 2) {
+      af.push(`atempo=${spd.toFixed(4)}`);
+    }
+    if (includeIdentityVol || origVol !== 1) {
+      af.push(`volume=${origVol.toFixed(2)}`);
+    }
+    return af;
+  };
 
   if (useComplexVideo || hasVoice || hasBgm || hasMultiClips) {
     const complexParts = [];
@@ -963,14 +1215,13 @@ function buildStudioExportJob(opts) {
     if (hasBgm) bgmIdx = nextInputIdx++;
 
     if (useOrigAudio) {
-      const af = [];
-      if (spd && spd !== 1 && spd >= 0.5 && spd <= 2) af.push(`atempo=${spd}`);
-      af.push(`volume=${origVol.toFixed(2)}`);
+      const af = buildOrigAudioFilters(true);
       complexParts.push(`${srcA}${af.join(',')}[aorig]`);
       audioInputs.push('[aorig]');
     }
     if (hasVoice) {
-      complexParts.push(`[${voiceIdx}:a]volume=${voiceVol.toFixed(2)}[avoice]`);
+      const voiceTempo = antiPlan && spd !== 1 && spd >= 0.5 && spd <= 2 ? `atempo=${spd.toFixed(4)},` : '';
+      complexParts.push(`[${voiceIdx}:a]${voiceTempo}volume=${voiceVol.toFixed(2)}[avoice]`);
       audioInputs.push('[avoice]');
     }
     if (hasBgm) {
@@ -991,16 +1242,27 @@ function buildStudioExportJob(opts) {
     if (opts.muteOriginal || origVol <= 0.01 || !srcInfo.hasAudio) {
       args.push('-an');
     } else {
-      const af = [];
-      if (spd && spd !== 1 && spd >= 0.5 && spd <= 2) af.push(`atempo=${spd}`);
-      if (origVol !== 1) af.push(`volume=${origVol.toFixed(2)}`);
+      const af = buildOrigAudioFilters(false);
       if (af.length) args.push('-af', af.join(','));
     }
   }
 
   const useGpu = isNvencAvailable();
-  const cpuTail = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-c:a', 'aac', '-b:a', '192k', '-pix_fmt', 'yuv420p', '-movflags', '+faststart'];
-  const gpuTail = ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '23', '-b:v', '0', '-c:a', 'aac', '-b:a', '192k', '-pix_fmt', 'yuv420p', '-movflags', '+faststart'];
+  const crfVal = String(antiPlan ? antiPlan.crf : 22);
+  const cqVal = String(antiPlan ? antiPlan.crf + 1 : 23);
+  const aBitrate = antiPlan ? antiPlan.audioBitrate : '192k';
+  const gopArgs = antiPlan ? ['-g', String(antiPlan.gop)] : [];
+  const metaArgs = [
+    '-map_metadata',
+    '-1',
+    '-map_chapters',
+    '-1',
+    ...(antiPlan
+      ? ['-metadata', `creation_time=${new Date().toISOString()}`, '-metadata', `comment=n3on_${antiPlan.nonce}`]
+      : []),
+  ];
+  const cpuTail = [...metaArgs, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', crfVal, ...gopArgs, '-c:a', 'aac', '-b:a', aBitrate, '-pix_fmt', 'yuv420p', '-movflags', '+faststart'];
+  const gpuTail = [...metaArgs, '-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', cqVal, '-b:v', '0', ...gopArgs, '-c:a', 'aac', '-b:a', aBitrate, '-pix_fmt', 'yuv420p', '-movflags', '+faststart'];
   const targetDurationSec = outDurationSec || (hasMultiClips
     ? validClips.reduce((s, c) => s + Math.max(0, c.endSec - c.startSec), 0)
     : trimWindow.durationSec);
@@ -1068,6 +1330,10 @@ const EDITOR_DOC_DEFAULTS = Object.freeze({
   rotate: 0,
   posX: 0.5,
   posY: 0.5,
+  antiReup: false,
+  antiReupLevel: 'standard',
+  antiReupCut: false,
+  antiReupAudio: true,
 });
 
 function secToHMS(sec) {
@@ -1136,6 +1402,10 @@ function buildStudioExportOpts(docIn = {}, ctx = {}) {
     rotate: n(doc.rotate, 0),
     posX: n(doc.posX, 0.5),
     posY: n(doc.posY, 0.5),
+    antiReup: Boolean(doc.antiReup),
+    antiReupLevel: ['light', 'standard', 'aggressive'].includes(doc.antiReupLevel) ? doc.antiReupLevel : 'standard',
+    antiReupCut: Boolean(doc.antiReupCut),
+    antiReupAudio: doc.antiReupAudio !== false,
     muteOriginal: Boolean(doc.muteOriginal),
     replaceOriginalAudio: Boolean(doc.replaceOrigAudio),
     voiceoverPath: voiceOn ? doc.voiceoverFile : undefined,
@@ -1480,6 +1750,8 @@ module.exports = {
   listLibraryAssets,
   getExportsDir,
   EDITOR_DOC_DEFAULTS,
+  buildAntiReupPlan,
+  buildStudioExportJob,
   buildStudioExportOpts,
   startDocExport,
   startBatchExport,

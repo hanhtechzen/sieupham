@@ -19,7 +19,11 @@ const tuning = {
   maxChunkFailures: 6,
   backoffBaseMs: 1000,
 };
-const SCOPES = ['https://www.googleapis.com/auth/youtube.upload', 'https://www.googleapis.com/auth/youtube.readonly'];
+const SCOPES = [
+  'https://www.googleapis.com/auth/youtube.upload',
+  'https://www.googleapis.com/auth/youtube.readonly',
+  'https://www.googleapis.com/auth/youtube',
+];
 
 // ---------- OAuth ----------
 const pendingAuth = new Map(); // state -> { accountId, verifier, redirectUri, createdAt }
@@ -146,6 +150,17 @@ function cleanText(s, max) {
   return String(s || '').replace(/[<>]/g, '').slice(0, max);
 }
 
+function normalizeYtLang(code) {
+  const c = String(code || '').trim();
+  if (!c) return '';
+  const low = c.toLowerCase();
+  if (low === 'pt' || low === 'pt-br') return 'pt-BR';
+  if (low === 'es' || low === 'es-419' || low === 'es-mx') return 'es-419';
+  if (low === 'es-es') return 'es';
+  if (/^[a-z]{2}(-[A-Za-z0-9]{2,4})?$/.test(c)) return c;
+  return '';
+}
+
 function buildMetadata(job) {
   let tags = Array.isArray(job.tags) ? job.tags : String(job.tags || '').split(',');
   tags = tags.map((t) => String(t).trim().replace(/[<>]/g, '')).filter(Boolean);
@@ -167,13 +182,18 @@ function buildMetadata(job) {
     status.privacyStatus = 'private';
     status.publishAt = new Date(job.publishAt).toISOString();
   }
+  const metaLang = normalizeYtLang(job.language);
+  const audioLang = normalizeYtLang(job.audioLanguage || job.language);
+  const snippet = {
+    title: cleanText(job.title, 100) || cleanText(path.parse(job.filePath).name, 100) || 'Video',
+    description: cleanText(job.description, 5000),
+    tags: kept,
+    categoryId: String(job.categoryId || '22'),
+  };
+  if (metaLang) snippet.defaultLanguage = metaLang;
+  if (audioLang) snippet.defaultAudioLanguage = audioLang;
   return {
-    snippet: {
-      title: cleanText(job.title, 100) || cleanText(path.parse(job.filePath).name, 100) || 'Video',
-      description: cleanText(job.description, 5000),
-      tags: kept,
-      categoryId: String(job.categoryId || '22'),
-    },
+    snippet,
     status,
   };
 }
@@ -245,6 +265,26 @@ async function setThumbnail(token, videoId, thumbPath, signal) {
     body: data,
     signal,
   });
+}
+
+async function addVideoToPlaylist(accessToken, playlistId, videoId, signal) {
+  const pid = String(playlistId || '').trim();
+  if (!pid || !videoId) return null;
+  const { body } = await fetchJson(`${endpoints.api}/playlistItems?part=snippet`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      snippet: {
+        playlistId: pid,
+        resourceId: { kind: 'youtube#video', videoId },
+      },
+    }),
+    signal,
+  });
+  return body;
 }
 
 /**
@@ -376,7 +416,17 @@ async function upload(job, ctx) {
       log(`⚠ Không tìm thấy ảnh thumbnail: ${job.thumbnailPath}`);
     }
   }
-  return { id: videoId, url: `https://www.youtube.com/watch?v=${videoId}` };
+  let playlistAdded = false;
+  if (job.playlistId) {
+    try {
+      await addVideoToPlaylist(token, job.playlistId, videoId, signal);
+      playlistAdded = true;
+      log(`Đã tự động thêm vào Playlist YouTube (${job.playlistId}).`);
+    } catch (e) {
+      log(`⚠ Không thêm được vào Playlist ${job.playlistId} (nếu tài khoản kết nối cũ chưa cấp quyền Playlist, hãy bấm Kết nối lại Google): ${e.message}`);
+    }
+  }
+  return { id: videoId, url: `https://www.youtube.com/watch?v=${videoId}`, playlistId: playlistAdded ? job.playlistId : '' };
 }
 
-module.exports = { startOAuth, finishOAuth, getAccessToken, testConnection, upload, buildMetadata, endpoints, tuning, SCOPES };
+module.exports = { startOAuth, finishOAuth, getAccessToken, testConnection, upload, buildMetadata, addVideoToPlaylist, endpoints, tuning, SCOPES };

@@ -43,7 +43,7 @@ interface Props {
 const NAV_ITEMS: Array<{ id: ModuleId; label: string; icon: typeof Film; color: string }> = [
   { id: 'projects', label: 'Edit Video', icon: Film, color: '#a855f7' },
   { id: 'comics', label: 'Dịch truyện', icon: BookOpen, color: '#22c55e' },
-  { id: 'shorts', label: 'Shorts & Tiêu đề', icon: Clapperboard, color: '#ec4899' },
+  { id: 'shorts', label: 'Shorts 1-Click', icon: Clapperboard, color: '#ec4899' },
   { id: 'downloader', label: 'Tải video', icon: Download, color: '#3b82f6' },
   { id: 'manga_dl', label: 'Tải manga', icon: ImageDown, color: '#06b6d4' },
   { id: 'tts', label: 'TTS', icon: Volume2, color: '#f97316' },

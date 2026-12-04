@@ -293,6 +293,10 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
   const [rotate, setRotate] = useState(0);
   const [posX, setPosX] = useState(0.5);
   const [posY, setPosY] = useState(0.5);
+  const [antiReup, setAntiReup] = useState(false);
+  const [antiReupLevel, setAntiReupLevel] = useState<'light' | 'standard' | 'aggressive'>('standard');
+  const [antiReupCut, setAntiReupCut] = useState(false);
+  const [antiReupAudio, setAntiReupAudio] = useState(true);
 
   // Playback & Interactive Timeline
   const [playing, setPlaying] = useState(false);
@@ -362,7 +366,8 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
       watermarkOn, watermarkText, wmConfig, removeWmOn, removeWmBoxes, cheSubOn, cheSubY, cheSubH,
       overlayText, overlayFontSize, overlayColor, overlayY, trimStart, trimEnd,
       muteOriginal, replaceOrigAudio, voiceVolume, bgmVolume,
-      speed, volume, opacity, scale, rotate, posX, posY, videoClips,
+      speed, volume, opacity, scale, rotate, posX, posY,
+      antiReup, antiReupLevel, antiReupCut, antiReupAudio, videoClips,
     }),
     [
       selectedFile, voiceoverFile, bgmFile, subtitleFile, subtitleCues, layerOrder, layerNames,
@@ -371,7 +376,8 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
       watermarkOn, watermarkText, wmConfig, removeWmOn, removeWmBoxes, cheSubOn, cheSubY, cheSubH,
       overlayText, overlayFontSize, overlayColor, overlayY, trimStart, trimEnd,
       muteOriginal, replaceOrigAudio, voiceVolume, bgmVolume,
-      speed, volume, opacity, scale, rotate, posX, posY, videoClips,
+      speed, volume, opacity, scale, rotate, posX, posY,
+      antiReup, antiReupLevel, antiReupCut, antiReupAudio, videoClips,
     ]
   );
   type EditorDocState = typeof docState;
@@ -439,6 +445,10 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
     set('rotate', setRotate);
     set('posX', setPosX);
     set('posY', setPosY);
+    set('antiReup', setAntiReup);
+    set('antiReupLevel', setAntiReupLevel);
+    set('antiReupCut', setAntiReupCut);
+    set('antiReupAudio', setAntiReupAudio);
     set('videoClips', (v) => {
       setVideoClips(v);
       // The restored cuts belong to the restored video: keep them when its metadata reloads.
@@ -1602,6 +1612,17 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
               >
                 <Crop size={12} /> Cắt khung
               </button>
+              <button
+                className={`btn ${antiReup ? 'btn-purple' : ''}`}
+                style={{ padding: '4px 10px', fontSize: 11.5 }}
+                title="Chống trùng lặp sâu: xóa metadata, zoom quỹ đạo động, xoay/lệch tốc ngẫu nhiên & đổi vân tay âm"
+                onClick={() => {
+                  setAntiReup((v) => !v);
+                  setInspectorMode('video');
+                }}
+              >
+                <ShieldCheck size={12} color={antiReup ? '#fde047' : '#a78bfa'} /> Anti-Reup{antiReup ? ' • BẬT' : ''}
+              </button>
               <div className="row" style={{ gap: 2, flexWrap: 'nowrap' }}>
                 <button
                   className={`btn ${wmConfig.enabled || removeWmOn || watermarkOn ? 'btn-active-tab' : ''}`}
@@ -2113,6 +2134,56 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
                     </div>
                   </div>
                 ))}
+              </div>
+
+              <div
+                style={{
+                  marginTop: 10,
+                  padding: '9px 10px',
+                  borderRadius: 8,
+                  border: antiReup ? '1px solid rgba(168,85,247,0.55)' : '1px solid var(--border)',
+                  background: antiReup ? 'rgba(124,58,237,0.12)' : 'rgba(255,255,255,0.02)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <label className="row" style={{ gap: 7, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={antiReup} onChange={(e) => setAntiReup(e.target.checked)} />
+                  <ShieldCheck size={13} color="#a78bfa" /> Chống trùng lặp sâu (Anti-Reup Pro)
+                </label>
+                {antiReup && (
+                  <>
+                    <div className="field">
+                      <label>Cấp độ biến đổi</label>
+                      <select
+                        className="select"
+                        value={antiReupLevel}
+                        onChange={(e) => {
+                          const lv = e.target.value as 'light' | 'standard' | 'aggressive';
+                          setAntiReupLevel(lv);
+                          if (lv === 'aggressive') setAntiReupCut(true);
+                        }}
+                      >
+                        <option value="light">Nhẹ • Zoom thở + Xoay vi mô + Xóa Metadata</option>
+                        <option value="standard">Tiêu chuẩn • + Lật gương + Lệch tốc ngẫu nhiên</option>
+                        <option value="aggressive">Mạnh • + Viền tối + Cắt nhịp vi mô phá VideoDNA</option>
+                      </select>
+                    </div>
+                    <label className="row" style={{ gap: 6, fontSize: 11.5, cursor: 'pointer' }}>
+                      <input type="checkbox" checked={antiReupAudio} onChange={(e) => setAntiReupAudio(e.target.checked)} />
+                      Đổi vân tay âm thanh gốc (Pitch + Lọc phổ)
+                    </label>
+                    <label className="row" style={{ gap: 6, fontSize: 11.5, cursor: 'pointer' }}>
+                      <input type="checkbox" checked={antiReupCut} onChange={(e) => setAntiReupCut(e.target.checked)} />
+                      Cắt nhịp vi mô (~110ms / 4s phá chuỗi frame)
+                    </label>
+                    <div className="muted" style={{ fontSize: 10.5, lineHeight: 1.35 }}>
+                      Mỗi bản xuất tự sinh bộ số ngẫu nhiên riêng (đồng bộ cả phụ đề & giọng lồng).
+                      {voiceoverFile && antiReupCut ? ' Đang gắn giọng lồng nên tự bỏ cắt frame để giữ tròn tiếng.' : ''}
+                    </div>
+                  </>
+                )}
               </div>
 
               {jobs.length > 0 && (
@@ -2652,7 +2723,21 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
                 </div>
                 <div className="field">
                   <label>Ngôn ngữ giọng đọc</label>
-                  <select className="select" value={dubLang} onChange={(e) => setDubLang(e.target.value)}>
+                  <select
+                    className="select"
+                    value={dubLang}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setDubLang(next);
+                      if (!dubVoice.startsWith('voice_')) {
+                        if (next === 'Spanish (Latin America)') setDubVoice('capcut-es-recap');
+                        else if (next === 'Spanish (Spain)') setDubVoice('es-ES-AlvaroNeural');
+                        else if (next === 'Brazilian Portuguese') setDubVoice('capcut-pt-recap');
+                        else if (next === 'English') setDubVoice('capcut-en-recap');
+                        else setDubVoice('capcut-hoatngon');
+                      }
+                    }}
+                  >
                     <option value="Tiếng Việt">Tiếng Việt</option>
                     <option value="English">English</option>
                     <option value="Spanish (Latin America)">Español (Latinoamérica)</option>
@@ -2663,11 +2748,19 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
                 <div className="field">
                   <label>Giọng đọc</label>
                   <select className="select" value={dubVoice} onChange={(e) => setDubVoice(e.target.value)}>
-                    <optgroup label="CapCut / Edge Neural">
+                    <optgroup label="Español / Português (Tier-2 Ngoại)">
+                      <option value="capcut-es-recap">Narrador Resumen Rápido - es-MX</option>
+                      <option value="capcut-es-drama">Narradora Drama / Manhwa - es-MX</option>
+                      <option value="es-ES-AlvaroNeural">Álvaro Documental - es-ES</option>
+                      <option value="capcut-pt-recap">Narrador Resumo Rápido - pt-BR</option>
+                      <option value="capcut-pt-drama">Narradora Drama / Manhwa - pt-BR</option>
+                    </optgroup>
+                    <optgroup label="English / Tiếng Việt">
+                      <option value="capcut-en-recap">Movie Recap Narrator - en-US</option>
+                      <option value="en-US-AriaNeural">Aria Expressive - en-US</option>
                       <option value="capcut-hoatngon">Cô Gái Hoạt Ngôn - vi-VN</option>
                       <option value="capcut-namreview">Nam Review Phim - vi-VN</option>
                       <option value="capcut-kechuyen">Giọng Kể Chuyện Trầm - vi-VN</option>
-                      <option value="capcut-en-recap">Movie Recap Narrator - en-US</option>
                     </optgroup>
                     {voiceProfiles.length > 0 && (
                       <optgroup label="Hồ sơ Giọng Clone">
@@ -2765,7 +2858,21 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
                 <div style={{ fontWeight: 700 }}><span className="pill">02</span> Giọng đọc & đầu ra</div>
                 <div className="field">
                   <label>Ngôn ngữ giọng đọc</label>
-                  <select className="select" value={reviewLang} onChange={(e) => setReviewLang(e.target.value)}>
+                  <select
+                    className="select"
+                    value={reviewLang}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setReviewLang(next);
+                      if (!reviewVoice.startsWith('voice_')) {
+                        if (next === 'Spanish (Latin America)') setReviewVoice('capcut-es-recap');
+                        else if (next === 'Spanish (Spain)') setReviewVoice('es-ES-AlvaroNeural');
+                        else if (next === 'Brazilian Portuguese') setReviewVoice('capcut-pt-recap');
+                        else if (next === 'English') setReviewVoice('capcut-en-recap');
+                        else setReviewVoice('capcut-hoatngon');
+                      }
+                    }}
+                  >
                     <option value="Tiếng Việt">Tiếng Việt</option>
                     <option value="English">English</option>
                     <option value="Spanish (Latin America)">Español (Latinoamérica)</option>
@@ -2776,11 +2883,19 @@ export function EditorView({ projectId = 'proj_default', projectName = 'Dự án
                 <div className="field">
                   <label>Giọng đọc (Neural / Giọng Clone)</label>
                   <select className="select" value={reviewVoice} onChange={(e) => setReviewVoice(e.target.value)}>
-                    <optgroup label="CapCut / Review Neural">
+                    <optgroup label="Español / Português (Tier-2 Ngoại)">
+                      <option value="capcut-es-recap">Narrador Resumen Rápido - es-MX</option>
+                      <option value="capcut-es-drama">Narradora Drama / Manhwa - es-MX</option>
+                      <option value="es-ES-AlvaroNeural">Álvaro Documental - es-ES</option>
+                      <option value="capcut-pt-recap">Narrador Resumo Rápido - pt-BR</option>
+                      <option value="capcut-pt-drama">Narradora Drama / Manhwa - pt-BR</option>
+                    </optgroup>
+                    <optgroup label="English / Tiếng Việt">
+                      <option value="capcut-en-recap">Movie Recap Narrator - en-US</option>
+                      <option value="en-US-AriaNeural">Aria Expressive - en-US</option>
                       <option value="capcut-hoatngon">Cô Gái Hoạt Ngôn - vi-VN</option>
                       <option value="capcut-namreview">Nam Review Phim - vi-VN</option>
                       <option value="capcut-kechuyen">Giọng Kể Chuyện Trầm - vi-VN</option>
-                      <option value="capcut-en-recap">Movie Recap Narrator - en-US</option>
                     </optgroup>
                     {voiceProfiles.length > 0 && (
                       <optgroup label="Hồ sơ Giọng Clone">

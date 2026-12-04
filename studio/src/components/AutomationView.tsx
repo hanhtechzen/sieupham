@@ -61,7 +61,7 @@ const TEMPLATES: Record<string, { label: string; nodes: FlowNode[]; edges: EdgeP
       { id: 'n_source', type: 'source', title: 'Video đầu vào', subtitle: 'Video bạn có quyền dùng', x: 230, y: 80, headerColor: '#1e3a8a', inputs: ['Vào'], outputs: ['Video'], config: { filePath: '' } },
       { id: 'n_stt', type: 'stt', title: 'STT • Lời thoại gốc', subtitle: 'Whisper Local / API', x: 440, y: 40, headerColor: '#0e7490', inputs: ['Video'], outputs: ['SRT'], config: { model: 'small', language: 'auto' } },
       { id: 'n_dub', type: 'dub', title: 'Lồng tiếng AI', subtitle: 'Dịch + giọng khớp mốc thời gian', x: 440, y: 210, headerColor: '#be185d', inputs: ['Video', 'SRT'], outputs: ['Audio + SRT'], config: { targetLang: 'Spanish (Latin America)', multiSpeaker: true, keepBackground: true } },
-      { id: 'n_transcode', type: 'transcode', title: 'Ghép giọng & phụ đề', subtitle: 'FFmpeg 1080p', x: 680, y: 120, headerColor: '#312e81', inputs: ['Video', 'Audio', 'SRT'], outputs: ['MP4'], config: { quality: '1080p', burnSrt: true, useExternalAudio: true, cheSub: false } },
+      { id: 'n_transcode', type: 'transcode', title: 'Ghép giọng & phụ đề', subtitle: 'FFmpeg 1080p • Anti-Reup', x: 680, y: 120, headerColor: '#312e81', inputs: ['Video', 'Audio', 'SRT'], outputs: ['MP4'], config: { quality: '1080p', burnSrt: true, useExternalAudio: true, cheSub: false, antiReup: true, antiReupLevel: 'standard', antiReupAudio: true } },
       { id: 'n_end', type: 'end', title: 'Hoàn tất', subtitle: 'Xuất file cuối', x: 680, y: 290, headerColor: '#1e293b', inputs: ['Vào'], outputs: [], config: {} },
     ],
     edges: [
@@ -79,7 +79,7 @@ const TEMPLATES: Record<string, { label: string; nodes: FlowNode[]; edges: EdgeP
       { id: 'n_start', type: 'start', title: 'Bắt đầu', subtitle: 'Kích hoạt thủ công', x: 30, y: 50, headerColor: '#166534', inputs: [], outputs: ['Tiếp'], config: {} },
       { id: 'n_source', type: 'source', title: 'Video đầu vào', subtitle: 'Chọn tệp từ Kho', x: 250, y: 40, headerColor: '#1e3a8a', inputs: ['Vào'], outputs: ['Video'], config: { filePath: '' } },
       { id: 'n_tts', type: 'tts', title: 'TTS • Tạo giọng đọc', subtitle: 'Edge Neural / Clone', x: 250, y: 210, headerColor: '#9a3412', inputs: ['Văn bản'], outputs: ['Audio'], config: { provider: 'edge', voice: 'vi-VN-HoaiMyNeural', text: 'Xin chào các bạn, cùng xem đoạn phim hấp dẫn ngay sau đây!' } },
-      { id: 'n_transcode', type: 'transcode', title: 'Chuyển mã FFmpeg', subtitle: 'Shorts 9:16 • H.264/AAC', x: 500, y: 80, headerColor: '#312e81', inputs: ['Video', 'Audio', 'SRT'], outputs: ['MP4'], config: { quality: 'Shorts / TikTok (9:16)', blurBg: true, cheSub: true, burnSrt: false, useExternalAudio: true, filterPreset: 'cinema' } },
+      { id: 'n_transcode', type: 'transcode', title: 'Chuyển mã FFmpeg', subtitle: 'Shorts 9:16 • H.264/AAC', x: 500, y: 80, headerColor: '#312e81', inputs: ['Video', 'Audio', 'SRT'], outputs: ['MP4'], config: { quality: 'Shorts / TikTok (9:16)', blurBg: true, cheSub: true, burnSrt: false, useExternalAudio: true, filterPreset: 'cinema', antiReup: true, antiReupLevel: 'standard', antiReupAudio: true } },
       { id: 'n_publish', type: 'publish', title: 'Đóng gói / Webhook', subtitle: 'Lưu thư mục published', x: 740, y: 120, headerColor: '#374151', inputs: ['Video'], outputs: ['Xong'], config: { webhookUrl: '' } },
       { id: 'n_end', type: 'end', title: 'Hoàn tất', subtitle: 'Kết thúc quy trình', x: 740, y: 270, headerColor: '#1e293b', inputs: ['Vào'], outputs: [], config: {} },
     ],
@@ -162,14 +162,15 @@ const PALETTE: Array<{ group: string; items: Array<{ type: string; label: string
 ];
 
 export function AutomationView() {
-  const [templateKey, setTemplateKey] = useState('shorts_reup');
-  const [workflowName, setWorkflowName] = useState('Quy trình Shorts Tự động');
-  const [nodes, setNodes] = useState<FlowNode[]>(TEMPLATES.shorts_reup.nodes);
-  const [edges, setEdges] = useState<EdgePair[]>(TEMPLATES.shorts_reup.edges);
+  const [templateKey, setTemplateKey] = useState('dub_es_ptbr');
+  const [workflowName, setWorkflowName] = useState('Lồng tiếng ES / PT-BR');
+  const [nodes, setNodes] = useState<FlowNode[]>(TEMPLATES.dub_es_ptbr.nodes);
+  const [edges, setEdges] = useState<EdgePair[]>(TEMPLATES.dub_es_ptbr.edges);
+  const [importingVideo, setImportingVideo] = useState(false);
   const [history, setHistory] = useState<Array<{ nodes: FlowNode[]; edges: EdgePair[] }>>([]);
   const [future, setFuture] = useState<Array<{ nodes: FlowNode[]; edges: EdgePair[] }>>([]);
 
-  const [selectedId, setSelectedId] = useState<string>('n_transcode');
+  const [selectedId, setSelectedId] = useState<string>('n_source');
   const [connectFrom, setConnectFrom] = useState<string | null>(null);
   const [paletteQuery, setPaletteQuery] = useState('');
   const [zoom, setZoom] = useState(92);
@@ -660,12 +661,42 @@ export function AutomationView() {
           <div className="muted" style={{ fontSize: 12, marginBottom: 12 }}>{selectedNode?.title} ({selectedNode?.type})</div>
 
           {selectedNode?.type === 'source' && (
-            <div className="field">
-              <label>Video nguồn</label>
-              <select className="select" value={String(selectedNode.config.filePath || '')} onChange={(e) => updateConfig('filePath', e.target.value)}>
-                <option value="">-- Chọn từ Kho tải về --</option>
-                {files.map((f) => <option key={f.path} value={f.path}>{f.name}</option>)}
-              </select>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="field">
+                <label>Đẩy video từ máy vào luồng</label>
+                <label className="btn btn-purple" style={{ justifyContent: 'center', cursor: importingVideo ? 'wait' : 'pointer' }}>
+                  <Upload size={13} /> {importingVideo ? 'Đang nạp video...' : 'Chọn file video (.mp4 / .mkv)'}
+                  <input
+                    type="file"
+                    accept="video/*,.mp4,.mkv,.mov,.webm"
+                    style={{ display: 'none' }}
+                    disabled={importingVideo}
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      setImportingVideo(true);
+                      try {
+                        const imported = await api.importLocalMedia(file);
+                        setFiles((prev) => [imported, ...prev.filter((x) => x.path !== imported.path)]);
+                        updateConfig('filePath', imported.path);
+                        setLogs((p) => [...p, `✓ Đã nạp video đầu vào: ${imported.name}`]);
+                      } catch (err) {
+                        setLogs((p) => [...p, `✗ Lỗi nạp video: ${err instanceof Error ? err.message : 'unknown'}`]);
+                      } finally {
+                        setImportingVideo(false);
+                      }
+                    }}
+                  />
+                </label>
+              </div>
+              <div className="field">
+                <label>Hoặc chọn từ Kho tải về</label>
+                <select className="select" value={String(selectedNode.config.filePath || '')} onChange={(e) => updateConfig('filePath', e.target.value)}>
+                  <option value="">-- Chọn từ Kho tải về --</option>
+                  {files.map((f) => <option key={f.path} value={f.path}>{f.name}</option>)}
+                </select>
+              </div>
             </div>
           )}
 
@@ -807,6 +838,30 @@ export function AutomationView() {
                 <input type="checkbox" checked={Boolean(selectedNode.config.useExternalAudio)} onChange={(e) => updateConfig('useExternalAudio', e.target.checked)} />
                 Ghép giọng TTS từ node trước
               </label>
+              <label className="row" style={{ gap: 6, fontSize: 12.5, fontWeight: 600 }}>
+                <input type="checkbox" checked={Boolean(selectedNode.config.antiReup)} onChange={(e) => updateConfig('antiReup', e.target.checked)} />
+                Chống trùng lặp sâu (Anti-Reup Pro)
+              </label>
+              {Boolean(selectedNode.config.antiReup) && (
+                <>
+                  <div className="field">
+                    <label>Mức Anti-Reup</label>
+                    <select className="select" value={String(selectedNode.config.antiReupLevel || 'standard')} onChange={(e) => updateConfig('antiReupLevel', e.target.value)}>
+                      <option value="light">Nhẹ (Review / Lồng tiếng)</option>
+                      <option value="standard">Tiêu chuẩn (Shorts / TikTok)</option>
+                      <option value="aggressive">Mạnh (Phá chuỗi VideoDNA)</option>
+                    </select>
+                  </div>
+                  <label className="row" style={{ gap: 6, fontSize: 12 }}>
+                    <input type="checkbox" checked={selectedNode.config.antiReupAudio !== false} onChange={(e) => updateConfig('antiReupAudio', e.target.checked)} />
+                    Đổi vân tay âm thanh gốc
+                  </label>
+                  <label className="row" style={{ gap: 6, fontSize: 12 }}>
+                    <input type="checkbox" checked={Boolean(selectedNode.config.antiReupCut)} onChange={(e) => updateConfig('antiReupCut', e.target.checked)} />
+                    Cắt nhịp vi mô (~110ms / 4s)
+                  </label>
+                </>
+              )}
             </div>
           )}
 
@@ -873,6 +928,16 @@ export function AutomationView() {
                             <option value="private">Riêng tư</option>
                             <option value="unlisted">Không công khai</option>
                             <option value="public">Công khai</option>
+                          </select>
+                        </div>
+                        <div className="field">
+                          <label>Ngôn ngữ Video & Âm thanh (YouTube SEO)</label>
+                          <select className="select" value={String(cfg.language || '')} onChange={(e) => updateConfig('language', e.target.value)}>
+                            <option value="">Theo luồng (tự nhận từ bước Lồng tiếng / Dịch)</option>
+                            <option value="es">Español (es-419 • Mỹ Latin / TBN)</option>
+                            <option value="pt-BR">Português (pt-BR • Brazil)</option>
+                            <option value="en">English (en • US / UK)</option>
+                            <option value="vi">Tiếng Việt (vi)</option>
                           </select>
                         </div>
                         <div className="field">

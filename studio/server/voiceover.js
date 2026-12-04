@@ -17,6 +17,9 @@ const WORKER_SCRIPT = path.join(__dirname, 'workers', 'ai_worker.py');
 const VOICES_FILE = path.join(DATA_DIR, 'voices.json');
 const VOICES_DIR = path.join(DATA_DIR, 'voices');
 const TEMP_DIR = path.join(DATA_DIR, 'temp');
+// Cue-by-cue timed dubbing (and per-speaker voices) for up to this many dialogue lines (~3h film).
+const MAX_TIMED_DUB_CUES = 3000;
+const EDGE_BATCH_SIZE = 80;
 
 // Real Neural Voices catalog
 const VOICE_CATALOG = {
@@ -45,6 +48,10 @@ const VOICE_CATALOG = {
     { id: 'capcut-kechuyen', label: 'Giọng Kể Chuyện Trầm Ấm - vi-VN', baseVoice: 'vi-VN-NamMinhNeural', rate: '-6%', pitch: '+0Hz' },
     { id: 'capcut-drama', label: 'Nữ Kịch Tính / Mạn Kịch - vi-VN', baseVoice: 'vi-VN-HoaiMyNeural', rate: '+8%', pitch: '+0Hz' },
     { id: 'capcut-en-recap', label: 'Movie Recap Narrator - en-US', baseVoice: 'en-US-GuyNeural', rate: '+8%', pitch: '+0Hz' },
+    { id: 'capcut-es-recap', label: 'Narrador Resumen Rápido (LatAm) - es-MX', baseVoice: 'es-MX-JorgeNeural', rate: '+10%', pitch: '+0Hz' },
+    { id: 'capcut-es-drama', label: 'Narradora Drama / Manhwa (LatAm) - es-MX', baseVoice: 'es-MX-DaliaNeural', rate: '+10%', pitch: '+0Hz' },
+    { id: 'capcut-pt-recap', label: 'Narrador Resumo Rápido (Brasil) - pt-BR', baseVoice: 'pt-BR-AntonioNeural', rate: '+10%', pitch: '+0Hz' },
+    { id: 'capcut-pt-drama', label: 'Narradora Drama / Manhwa (Brasil) - pt-BR', baseVoice: 'pt-BR-FranciscaNeural', rate: '+10%', pitch: '+0Hz' },
   ],
   google: [
     { id: 'vi', label: 'Tiếng Việt (Google) - vi-VN' },
@@ -135,61 +142,81 @@ function formatEdgePitch(pitchVal) {
 
 let edgeCooldownUntil = 0;
 
-async function generateEdgeTts(text, outputPath, voice = 'vi-VN-HoaiMyNeural', rate = 0, pitch = 0) {
-  const rateStr = formatEdgeRate(rate);
-  const pitchStr = formatEdgePitch(pitch);
-  const edgeAllowed = Date.now() >= edgeCooldownUntil;
+const waitMs = (ms) => new Promise((r) => setTimeout(r, ms));
+// Dub retry pacing. N3ON_FAST_RETRY=1 shrinks the waits for automated tests only.
+const FAST_RETRY = process.env.N3ON_FAST_RETRY === '1';
+const DUB_CUE_RETRY_DELAYS_MS = FAST_RETRY ? [0, 5, 10] : [0, 3000, 12000];
+const DUB_LOT_RETRY_WAIT_MS = FAST_RETRY ? 10 : 20000;
+const DUB_MAX_LOT_RETRIES = 6;
 
-  if (edgeAllowed) {
-    let caps = await probeLocalAiCapabilities();
-    if (!caps.edge_tts) {
-      caps = await probeLocalAiCapabilities(true);
-    }
+/** Edge TTS only (python edge_tts, then Node msedge-tts). Returns null instead of falling back to Google. */
+async function tryEdgeVoice(text, outputPath, voice, rateStr, pitchStr, { tripCooldown = true } = {}) {
+  let caps = await probeLocalAiCapabilities();
+  if (!caps.edge_tts) caps = await probeLocalAiCapabilities(true);
 
-    // Tier 1: Python edge_tts (fast 10s timeout; trips 90s circuit breaker on NoAudioReceived/rate-limit)
-    if (caps.edge_tts) {
-      ensureDir(TEMP_DIR);
-      const payloadFile = path.join(TEMP_DIR, `edge_${Date.now()}_${Math.random().toString(16).slice(2, 6)}.json`);
-      fs.writeFileSync(payloadFile, JSON.stringify({ text, voice, rate: rateStr, pitch: pitchStr }), 'utf8');
-      try {
-        const res = await runPythonWorker('edge_tts', ['--input', payloadFile, '--output', outputPath], 15000);
-        try { fs.unlinkSync(payloadFile); } catch { /* ignore */ }
-        return { path: res.path, provider: res.provider };
-      } catch {
-        try { fs.unlinkSync(payloadFile); } catch { /* ignore */ }
-      }
-    }
-
-    // Tier 2: Node msedge-tts (strict 4s timeout so it never hangs for 30s!)
+  // Tier 1: Python edge_tts
+  if (caps.edge_tts) {
+    ensureDir(TEMP_DIR);
+    const payloadFile = path.join(TEMP_DIR, `edge_${Date.now()}_${Math.random().toString(16).slice(2, 6)}.json`);
+    fs.writeFileSync(payloadFile, JSON.stringify({ text, voice, rate: rateStr, pitch: pitchStr }), 'utf8');
     try {
-      const buf = await Promise.race([
-        (async () => {
-          const tts = new MsEdgeTTS();
-          await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
-          const { audioStream } = tts.toStream(text, { rate: rateStr, pitch: pitchStr });
-          const chunks = [];
-          await new Promise((resolve, reject) => {
-            audioStream.on('data', (c) => chunks.push(c));
-            audioStream.on('end', resolve);
-            audioStream.on('error', reject);
-          });
-          return Buffer.concat(chunks);
-        })(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('msedge timeout')), 4000)),
-      ]);
-      if (buf && buf.length > 0) {
-        fs.writeFileSync(outputPath, buf);
-        return { path: outputPath, provider: `edge-tts:${voice}` };
-      }
+      const res = await runPythonWorker('edge_tts', ['--input', payloadFile, '--output', outputPath], 15000);
+      if (res && res.path && fs.existsSync(res.path)) return { path: res.path, provider: res.provider || `edge-tts:${voice}` };
     } catch {
-      // Trip 90s circuit breaker so subsequent cues skip dead Edge TTS immediately (0ms)!
-      edgeCooldownUntil = Date.now() + 90000;
+      // try Node client
+    } finally {
+      try { fs.unlinkSync(payloadFile); } catch { /* ignore */ }
     }
   }
 
-  // Tier 3: Instant parallel Google TTS fallback
-  const lang = voice.startsWith('en-') ? 'en' : voice.startsWith('zh-') ? 'zh-CN' : voice.startsWith('ja-') ? 'ja' : voice.startsWith('ko-') ? 'ko' : 'vi';
-  const g = await generateGoogleTts(text, outputPath, lang);
+  // Tier 2: Node msedge-tts (strict timeout so it never hangs)
+  try {
+    const buf = await Promise.race([
+      (async () => {
+        const tts = new MsEdgeTTS();
+        await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+        const { audioStream } = tts.toStream(text, { rate: rateStr, pitch: pitchStr });
+        const chunks = [];
+        await new Promise((resolve, reject) => {
+          audioStream.on('data', (c) => chunks.push(c));
+          audioStream.on('end', resolve);
+          audioStream.on('error', reject);
+        });
+        return Buffer.concat(chunks);
+      })(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('msedge timeout')), 6000)),
+    ]);
+    if (buf && buf.length > 0) {
+      fs.writeFileSync(outputPath, buf);
+      return { path: outputPath, provider: `edge-tts:${voice}` };
+    }
+  } catch {
+    // Trip 90s circuit breaker so interactive TTS skips a dead Edge immediately.
+    if (tripCooldown) edgeCooldownUntil = Date.now() + 90000;
+  }
+  return null;
+}
+
+function googleLangForVoice(voice) {
+  const v = String(voice || '');
+  if (v.startsWith('en-')) return 'en';
+  if (v.startsWith('es-')) return 'es';
+  if (v.startsWith('pt-')) return 'pt-BR';
+  if (v.startsWith('zh-')) return 'zh-CN';
+  if (v.startsWith('ja-')) return 'ja';
+  if (v.startsWith('ko-')) return 'ko';
+  return 'vi';
+}
+
+async function generateEdgeTts(text, outputPath, voice = 'vi-VN-HoaiMyNeural', rate = 0, pitch = 0) {
+  const rateStr = formatEdgeRate(rate);
+  const pitchStr = formatEdgePitch(pitch);
+  if (Date.now() >= edgeCooldownUntil) {
+    const r = await tryEdgeVoice(text, outputPath, voice, rateStr, pitchStr);
+    if (r) return r;
+  }
+  // Tier 3: Instant Google TTS fallback (interactive TTS only; dubbing uses tryEdgeVoice with retries)
+  const g = await generateGoogleTts(text, outputPath, googleLangForVoice(voice));
   return { ...g, provider: `google-fast(${voice})` };
 }
 
@@ -1108,6 +1135,154 @@ function mergeTimedAudioSegments(segments, outputPath) {
   });
 }
 
+// ---------------------------------------------------------------------------------------------
+// Dub timing fit + quality report
+// ---------------------------------------------------------------------------------------------
+
+// Characters per second a neural voice speaks at ~+10% rate. [GUESS: ~15 cps for es / pt]
+const DUB_CHARS_PER_SEC = 15;
+
+function dubSlotSec(cues, i) {
+  const c = cues[i];
+  const next = cues[i + 1];
+  if (next && next.startSec > c.startSec + 0.4) return next.startSec - c.startSec - 0.06;
+  return Infinity;
+}
+
+function extractJsonObject(text) {
+  const s = String(text || '');
+  const a = s.indexOf('{');
+  const b = s.lastIndexOf('}');
+  if (a < 0 || b <= a) return null;
+  try {
+    return JSON.parse(s.slice(a, b + 1));
+  } catch {
+    return null;
+  }
+}
+
+/** Rewrites (via LLM) only the translated lines too long for their slot. Timings never change. */
+async function fitDubLinesToTiming(srt, targetLang) {
+  const cues = parseDetailedSrt(srt);
+  const over = [];
+  cues.forEach((c, i) => {
+    const slot = dubSlotSec(cues, i);
+    if (!Number.isFinite(slot)) return;
+    const budget = Math.max(8, Math.floor(slot * DUB_CHARS_PER_SEC));
+    if (c.text.length > budget * 1.15) over.push({ i, budget });
+  });
+  if (!over.length) return { srt, shortened: 0, note: '' };
+  // Local engines (Ollama / LM Studio) always report "configured"; only count them when actually selected.
+  const activeAi = loadSettings().activeAiProvider;
+  const hasLlm = listProviders().some((p) => p.configured && !p.free && (!p.local || activeAi === p.id));
+  if (!hasLlm) {
+    return {
+      srt,
+      shortened: 0,
+      note: `${over.length} câu dịch dài hơn thời lượng (chưa cắm AI để rút gọn) — sẽ phải đọc nhanh hơn.`,
+    };
+  }
+  const langName = findLanguage(targetLang).llmName;
+  let shortened = 0;
+  for (let k = 0; k < over.length; k += 40) {
+    const chunk = over.slice(k, k + 40);
+    const prompt = [
+      `Rewrite each dubbing line in ${langName} so it is SHORTER, keeps the same meaning and sounds natural when spoken.`,
+      'Each line must not exceed its max_chars. Do not merge or drop lines. No quotes, no notes.',
+      'Return only JSON: {"lines":[{"id":<id>,"text":"..."}]}',
+      JSON.stringify(chunk.map((o) => ({ id: o.i, max_chars: o.budget, text: cues[o.i].text }))),
+    ].join('\n');
+    try {
+      const res = await generateText({ prompt, system: 'You are a professional dubbing script adapter. Reply with valid JSON only.' });
+      const parsed = extractJsonObject(res.text);
+      for (const item of (parsed && Array.isArray(parsed.lines) ? parsed.lines : [])) {
+        const idx = Number(item.id);
+        const t = String(item.text || '').replace(/\s+/g, ' ').trim();
+        if (!chunk.some((o) => o.i === idx) || !t) continue;
+        if (t.length < cues[idx].text.length) {
+          cues[idx].text = t;
+          shortened++;
+        }
+      }
+    } catch {
+      // keep the original translation for this chunk
+    }
+  }
+  const rebuilt = cues.map((c, idx) => `${idx + 1}\n${c.startTc} --> ${c.endTc}\n${c.text}`).join('\n\n');
+  const note = shortened < over.length ? `Đã rút gọn ${shortened}/${over.length} câu dịch quá dài.` : '';
+  return { srt: rebuilt, shortened, note };
+}
+
+function fmtReportTime(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return h ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}` : `${m}:${String(r).padStart(2, '0')}`;
+}
+
+/**
+ * Per-video dub quality: silent lines, lines switched to the Google fallback voice, lines sped up a lot,
+ * lines that still overlap the next one (mergeTimedAudioSegments caps speed-up at 1.45x), background status.
+ */
+function buildDubSyncReport(cues, { timed = true, shortenedLines = 0, backgroundRequested = false, backgroundOk = false } = {}) {
+  const issues = [];
+  let missing = 0;
+  let google = 0;
+  let fast = 0;
+  let overlap = 0;
+  if (timed) {
+    cues.forEach((c, i) => {
+      const at = fmtReportTime(c.startSec);
+      if (!c.audioPath || !fs.existsSync(c.audioPath)) {
+        missing++;
+        issues.push({ line: i + 1, time: at, startSec: c.startSec, kind: 'missing', detail: 'Mất tiếng (không tạo được giọng)' });
+        return;
+      }
+      if (c.ttsEngine === 'google') {
+        google++;
+        issues.push({ line: i + 1, time: at, startSec: c.startSec, kind: 'voice_switch', detail: 'Đổi sang giọng Google dự phòng' });
+      }
+      const slot = dubSlotSec(cues, i);
+      const dur = Number(c.audioDurSec) || 0;
+      if (!Number.isFinite(slot) || dur <= 0) return;
+      const ratio = dur / Math.max(0.01, slot);
+      if ((slot > 0.45 && ratio > 1.45) || (slot <= 0.45 && dur > slot + 0.15)) {
+        overlap++;
+        issues.push({ line: i + 1, time: at, startSec: c.startSec, kind: 'overlap', detail: `Chồng tiếng với câu sau (cần x${ratio.toFixed(2)}, tối đa x1.45)` });
+      } else if (ratio > 1.25) {
+        fast++;
+        issues.push({ line: i + 1, time: at, startSec: c.startSec, kind: 'fast', detail: `Đọc nhanh x${ratio.toFixed(2)}` });
+      }
+    });
+  }
+  const backgroundSeparated = backgroundRequested ? backgroundOk : null;
+  const needsReview = !timed || missing > 0 || overlap > 0 || google > 0 || backgroundSeparated === false;
+  const parts = [];
+  if (!timed) parts.push('Không khớp từng câu (đọc liền một mạch)');
+  if (missing) parts.push(`${missing} câu mất tiếng`);
+  if (overlap) parts.push(`${overlap} câu chồng tiếng`);
+  if (google) parts.push(`${google} câu đổi giọng Google`);
+  if (fast) parts.push(`${fast} câu đọc nhanh >x1.25`);
+  if (backgroundSeparated === false) parts.push('tách nhạc nền thất bại (còn lẫn tiếng gốc 22%)');
+  const summary = parts.length
+    ? `${needsReview ? 'CẦN KIỂM TRA' : 'Tạm ổn'}: ${parts.join(', ')}.`
+    : `Tiếng chuẩn: ${cues.length}/${cues.length} câu khớp giờ, không chồng, không mất tiếng.`;
+  return {
+    totalLines: cues.length,
+    timed,
+    missingLines: missing,
+    overlapLines: overlap,
+    googleFallbackLines: google,
+    fastLines: fast,
+    shortenedLines,
+    backgroundSeparated,
+    needsReview,
+    summary,
+    issues: issues.sort((a, b) => a.startSec - b.startSec).slice(0, 60),
+  };
+}
+
 async function remixDubSegments({ cues = [], outputDir = '' }) {
   const valid = (Array.isArray(cues) ? cues : []).filter((c) => c && c.audioPath && fs.existsSync(c.audioPath));
   if (valid.length === 0) {
@@ -1275,7 +1450,19 @@ async function createAiDubbing({
     provider: 'auto',
     sourceLang: sourceLang || 'auto',
   });
-  const dubbedSrt = tr.translated;
+  let dubbedSrt = tr.translated;
+
+  // 2b. Spanish / Portuguese run ~20-30% longer than the source: ask the LLM (when one is configured)
+  // to rewrite only the lines that would not fit their time slot, so they never need heavy speed-up.
+  let shortenedLines = 0;
+  try {
+    const fit = await fitDubLinesToTiming(dubbedSrt, targetLang);
+    dubbedSrt = fit.srt;
+    shortenedLines = fit.shortened;
+    if (fit.note) warnings.push(fit.note);
+  } catch (e) {
+    warnings.push(`Không rút gọn được câu dịch dài (${String(e.message || e).slice(0, 120)}) — giữ bản dịch gốc.`);
+  }
 
   // 3. Save original & dubbed SRT files in outputDir
   let originalSrtPath = '';
@@ -1304,8 +1491,8 @@ async function createAiDubbing({
   if (multiSpeaker) {
     if (!videoPath || !fs.existsSync(videoPath)) {
       warnings.push('Lồng tiếng nhiều giọng cần video/âm thanh gốc để nhận diện người nói — đang dùng một giọng.');
-    } else if (cues.length === 0 || cues.length > 200) {
-      warnings.push('Lồng tiếng nhiều giọng chỉ hỗ trợ 1–200 câu thoại có mốc thời gian — đang dùng một giọng.');
+    } else if (cues.length === 0 || cues.length > MAX_TIMED_DUB_CUES) {
+      warnings.push(`Lồng tiếng nhiều giọng chỉ hỗ trợ 1–${MAX_TIMED_DUB_CUES} câu thoại có mốc thời gian — đang dùng một giọng.`);
     } else {
       try {
         const det = await detectSpeakers({ mediaPath: videoPath, cues });
@@ -1358,7 +1545,7 @@ async function createAiDubbing({
     return { provider: prov, voice: v, voiceProfileId: profile, rate: sp ? sp.rate : '', pitch: sp ? sp.pitch : '', batch };
   };
 
-  if (cues.length > 0 && cues.length <= 200) {
+  if (cues.length > 0 && cues.length <= MAX_TIMED_DUB_CUES) {
     ensureDir(segDir);
     const plans = cues.map(planFor);
 
@@ -1370,72 +1557,109 @@ async function createAiDubbing({
       if (!groups.has(key)) groups.set(key, { ...p.batch, idx: [] });
       groups.get(key).idx.push(idx);
     });
-    if (groups.size > 0 && Date.now() >= edgeCooldownUntil) {
+    if (groups.size > 0) {
       const caps = await probeLocalAiCapabilities();
       if (caps.edge_tts) {
         ensureDir(TEMP_DIR);
+        // Long films: split each voice group into lots of EDGE_BATCH_SIZE so one worker call never
+        // hits its timeout. A lot Microsoft rejects is retried after a pause instead of switching voice.
+        const lots = [];
         for (const g of groups.values()) {
-          if (Date.now() < edgeCooldownUntil) break;
+          for (let k = 0; k < g.idx.length; k += EDGE_BATCH_SIZE) lots.push({ ...g, idx: g.idx.slice(k, k + EDGE_BATCH_SIZE) });
+        }
+        let lotRetries = 0;
+        for (let li = 0; li < lots.length; li++) {
+          const g = lots[li];
+          const pending = g.idx.filter((idx) => !cues[idx].audioPath);
+          if (!pending.length) continue;
           const batchFile = path.join(TEMP_DIR, `edge_batch_${Date.now()}_${Math.random().toString(16).slice(2, 6)}.json`);
-          const items = g.idx.map((idx) => ({
+          const items = pending.map((idx) => ({
             index: idx,
             text: cues[idx].text,
-            outPath: path.join(segDir, `AUDIO_${String(idx + 1).padStart(3, '0')}.mp3`),
+            outPath: path.join(segDir, `AUDIO_${String(idx + 1).padStart(4, '0')}.mp3`),
           }));
           fs.writeFileSync(batchFile, JSON.stringify({ items, voice: g.voice, rate: g.rate, pitch: g.pitch, concurrency: 10 }), 'utf8');
+          let okCount = 0;
           try {
-            const bres = await runPythonWorker('edge_tts_batch', ['--input', batchFile], 60000);
-            let okCount = 0;
+            const bres = await runPythonWorker('edge_tts_batch', ['--input', batchFile], Math.max(60000, items.length * 1500));
             for (const r of bres.results || []) {
               const c = cues[r.index];
               if (r.ok && r.path && fs.existsSync(r.path) && c) {
                 c.audioPath = r.path;
                 c.audioName = path.basename(r.path);
+                c.ttsEngine = 'edge';
                 okCount++;
               }
             }
             if (okCount > 0) usedProviders.add(g.label || bres.provider);
-            // Edge TTS returned 0/N (Microsoft rate-limited) -> trip circuit breaker for 90s so fallback is instant!
-            else edgeCooldownUntil = Date.now() + 90000;
           } catch {
-            edgeCooldownUntil = Date.now() + 90000;
+            okCount = 0;
           } finally {
             try { fs.unlinkSync(batchFile); } catch { /* ignore */ }
+          }
+          // Whole lot rejected (rate limit / network blip): pause and retry the same lot.
+          if (okCount === 0 && lotRetries < DUB_MAX_LOT_RETRIES) {
+            lotRetries++;
+            warnings.push(`Edge TTS tạm từ chối lô ${li + 1}/${lots.length} — chờ rồi thử lại (lần ${lotRetries}).`);
+            await waitMs(DUB_LOT_RETRY_WAIT_MS);
+            li--;
           }
         }
       }
     }
 
-    // Fallback or fill any missed cue using 10-way concurrent worker (instant with Google fast fallback!)
+    // Fill any missed cue one by one: same voice with retries; Google only as a flagged last resort.
     const missingIdx = cues.map((c, idx) => (!c.audioPath ? idx : -1)).filter((i) => i >= 0);
     if (missingIdx.length > 0) {
-      const CONCURRENCY = 10;
+      const CONCURRENCY = 6;
       let cursor = 0;
       const worker = async () => {
         while (cursor < missingIdx.length) {
           const i = missingIdx[cursor++];
           const c = cues[i];
           const p = plans[i];
-          let ok = false;
-          for (let attempt = 0; attempt < 2 && !ok; attempt++) {
+          const segBase = path.join(segDir, `AUDIO_${String(i + 1).padStart(4, '0')}`);
+          for (let attempt = 0; attempt < DUB_CUE_RETRY_DELAYS_MS.length && !c.audioPath; attempt++) {
+            if (DUB_CUE_RETRY_DELAYS_MS[attempt]) await waitMs(DUB_CUE_RETRY_DELAYS_MS[attempt]);
             try {
-              const res = await generateVoiceover({
-                text: c.text,
-                provider: p.provider,
-                voice: p.voice,
-                voiceProfileId: p.voiceProfileId,
-                rate: p.rate || 0,
-                pitch: p.pitch || 0,
-              });
-              usedProviders.add(res.provider);
-              const segName = `AUDIO_${String(i + 1).padStart(3, '0')}${path.extname(res.path) || '.mp3'}`;
-              const segFile = path.join(segDir, segName);
-              fs.copyFileSync(res.path, segFile);
-              c.audioPath = segFile;
-              c.audioName = segName;
-              ok = true;
+              if (p.batch) {
+                const r = await tryEdgeVoice(c.text, `${segBase}.mp3`, p.batch.voice, p.batch.rate, p.batch.pitch, { tripCooldown: false });
+                if (r) {
+                  c.audioPath = r.path;
+                  c.audioName = path.basename(r.path);
+                  c.ttsEngine = 'edge';
+                  usedProviders.add(p.batch.label || r.provider);
+                }
+              } else {
+                const res = await generateVoiceover({
+                  text: c.text,
+                  provider: p.provider,
+                  voice: p.voice,
+                  voiceProfileId: p.voiceProfileId,
+                  rate: p.rate || 0,
+                  pitch: p.pitch || 0,
+                });
+                const segFile = `${segBase}${path.extname(res.path) || '.mp3'}`;
+                fs.copyFileSync(res.path, segFile);
+                c.audioPath = segFile;
+                c.audioName = path.basename(segFile);
+                c.ttsEngine = /google/i.test(String(res.provider)) ? 'google' : String(res.provider || p.provider);
+                usedProviders.add(res.provider);
+              }
             } catch {
-              if (attempt === 1) c.audioPath = '';
+              // next attempt
+            }
+          }
+          // Last resort for Edge voices: a different (Google) voice beats a silent line — flagged in the report.
+          if (!c.audioPath && p.batch) {
+            try {
+              const g = await generateGoogleTts(c.text, `${segBase}.mp3`, googleLangForVoice(p.batch.voice));
+              c.audioPath = g.path;
+              c.audioName = path.basename(g.path);
+              c.ttsEngine = 'google';
+              usedProviders.add('google-tts (dự phòng)');
+            } catch {
+              c.audioPath = '';
             }
           }
         }
@@ -1443,17 +1667,21 @@ async function createAiDubbing({
       await Promise.all(Array.from({ length: Math.min(CONCURRENCY, missingIdx.length) }, () => worker()));
     }
 
-    // Probe all segment durations in parallel (takes ~0.3s instead of 7s!)
-    await Promise.all(
-      cues.map(async (c) => {
+    // Probe segment durations with a 16-wide pool (a long film can have thousands of cues; spawning one
+    // ffprobe per cue at once would exhaust Windows process handles).
+    let probeCursor = 0;
+    const probeWorker = async () => {
+      while (probeCursor < cues.length) {
+        const c = cues[probeCursor++];
         if (c.audioPath && fs.existsSync(c.audioPath)) {
           const dur = await probeAudioDuration(c.audioPath);
           c.audioDurSec = dur > 0 ? Number(dur.toFixed(2)) : Math.max(1.2, Math.min(8, c.endSec - c.startSec));
         } else {
           c.audioDurSec = Math.max(1, Math.min(6, c.endSec - c.startSec));
         }
-      })
-    );
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(16, cues.length) }, () => probeWorker()));
 
     // Clamp overly long Whisper gaps so timeline blocks match real spoken duration!
     for (let i = 0; i < cues.length; i++) {
@@ -1522,9 +1750,16 @@ async function createAiDubbing({
   }
 
   const ttsProvider = [...usedProviders].filter(Boolean).join(', ') || useProvider;
+  const syncReport = buildDubSyncReport(cues, {
+    timed: cues.length > 0 && cues.length <= MAX_TIMED_DUB_CUES,
+    shortenedLines,
+    backgroundRequested: Boolean(separationPromise),
+    backgroundOk: Boolean(mixedAudioPath),
+  });
   return {
     audioPath: finalAudioPath,
     ttsProvider,
+    syncReport,
     sttProvider,
     translateProvider: tr.provider,
     originalSrtPath,
@@ -1566,4 +1801,6 @@ module.exports = {
   startGpuCloneInstall,
   getGpuCloneInstallStatus,
   parseSrtBlocks,
+  buildDubSyncReport,
+  fitDubLinesToTiming,
 };

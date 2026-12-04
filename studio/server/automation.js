@@ -51,6 +51,7 @@ async function runPlatformPublish({ run, node, cfg, ctx, log, persistRuns: persi
       if (Number.isFinite(ts) && ts > Date.now() + 60 * 1000) publishAt = new Date(ts).toISOString();
       else log('  ⚠ Thời gian hẹn đăng đã qua — đăng ngay.');
     }
+    const autoLang = String(cfg.language || (ctx.targetLang ? findLanguage(ctx.targetLang).key : '') || '');
     job = enqueuePublish({
       platform,
       accountId: String(cfg.accountId || ''),
@@ -60,6 +61,8 @@ async function runPlatformPublish({ run, node, cfg, ctx, log, persistRuns: persi
       tags: String(cfg.tags || ''),
       privacy: String(cfg.privacy || 'private'),
       categoryId: String(cfg.categoryId || '22'),
+      language: autoLang,
+      audioLanguage: String(cfg.audioLanguage || autoLang),
       madeForKids: Boolean(cfg.madeForKids),
       thumbnailPath: String(cfg.thumbnailPath || ''),
       publishAt,
@@ -450,6 +453,10 @@ function executeRun(run) {
             // (music / effects) instead of leaving the dub on silence.
             replaceOriginalAudio: Boolean(cfg.useExternalAudio && ctx.audioPath) && ctx.dubHasBackground !== false,
             volume: cfg.useExternalAudio && ctx.audioPath && ctx.dubHasBackground === false ? 0.2 : undefined,
+            antiReup: Boolean(cfg.antiReup),
+            antiReupLevel: String(cfg.antiReupLevel || 'standard'),
+            antiReupCut: Boolean(cfg.antiReupCut),
+            antiReupAudio: cfg.antiReupAudio !== false,
           });
           run.pendingJobs[node.id] = { id: editJob.id, outputName: editJob.outputName };
           persistRuns();

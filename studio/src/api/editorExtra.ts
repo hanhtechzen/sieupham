@@ -7,6 +7,7 @@ export const PRESET_FIELDS = [
   'cheSubOn', 'cheSubY', 'cheSubH', 'overlayFontSize', 'overlayColor', 'overlayY',
   'subFontName', 'subFontSize', 'subLineHeight', 'subColor', 'subOutline', 'subBg', 'subPresetId', 'subMarginV',
   'muteOriginal', 'replaceOrigAudio', 'voiceVolume', 'bgmVolume', 'volume', 'speed',
+  'antiReup', 'antiReupLevel', 'antiReupCut', 'antiReupAudio',
 ] as const;
 
 export type PresetValues = Record<string, unknown>;

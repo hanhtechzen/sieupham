@@ -114,6 +114,8 @@ export interface PublishRequest {
   publishAt?: string;
   thumbnailPath?: string;
   categoryId?: string;
+  language?: string;
+  audioLanguage?: string;
   madeForKids?: boolean;
 }
 

@@ -256,7 +256,7 @@ export function PublishHistoryPanel({ accounts, files }: HistoryProps) {
   const [jobs, setJobs] = useState<PublishJob[]>([]);
   const [msg, setMsg] = useState('');
   const [expanded, setExpanded] = useState('');
-  const [manual, setManual] = useState<{ accountId: string; filePath: string; title: string; description: string; privacy: 'public' | 'unlisted' | 'private'; publishAt: string } | null>(null);
+  const [manual, setManual] = useState<{ accountId: string; filePath: string; title: string; description: string; privacy: 'public' | 'unlisted' | 'private'; language: string; publishAt: string } | null>(null);
 
   const load = async () => {
     try {
@@ -293,6 +293,8 @@ export function PublishHistoryPanel({ accounts, files }: HistoryProps) {
         title: manual.title,
         description: manual.description,
         privacy: manual.privacy,
+        language: manual.language || undefined,
+        audioLanguage: manual.language || undefined,
         publishAt: manual.publishAt ? new Date(manual.publishAt).toISOString() : undefined,
       });
       setManual(null);
@@ -312,7 +314,7 @@ export function PublishHistoryPanel({ accounts, files }: HistoryProps) {
         <button
           className="btn btn-purple"
           disabled={accounts.length === 0}
-          onClick={() => setManual({ accountId: accounts[0]?.id || '', filePath: files[0]?.path || '', title: '{{filename}}', description: '', privacy: 'private', publishAt: '' })}
+          onClick={() => setManual({ accountId: accounts[0]?.id || '', filePath: files[0]?.path || '', title: '{{filename}}', description: '', privacy: 'private', language: 'es', publishAt: '' })}
         >
           <Plus size={12} /> Đăng tệp
         </button>
@@ -339,11 +341,19 @@ export function PublishHistoryPanel({ accounts, files }: HistoryProps) {
           )}
           <div className="row" style={{ gap: 6 }}>
             {manualAcc?.platform === 'youtube' && (
-              <select className="select" value={manual.privacy} onChange={(e) => setManual({ ...manual, privacy: e.target.value as 'public' | 'unlisted' | 'private' })}>
-                <option value="private">Riêng tư</option>
-                <option value="unlisted">Không công khai</option>
-                <option value="public">Công khai</option>
-              </select>
+              <>
+                <select className="select" value={manual.privacy} onChange={(e) => setManual({ ...manual, privacy: e.target.value as 'public' | 'unlisted' | 'private' })}>
+                  <option value="private">Riêng tư</option>
+                  <option value="unlisted">Không công khai</option>
+                  <option value="public">Công khai</option>
+                </select>
+                <select className="select" value={manual.language} onChange={(e) => setManual({ ...manual, language: e.target.value })} title="Ngôn ngữ âm thanh & tiêu đề gửi lên YouTube API">
+                  <option value="es">Ngôn ngữ: ES (Mỹ Latin)</option>
+                  <option value="pt-BR">Ngôn ngữ: PT-BR (Brazil)</option>
+                  <option value="en">Ngôn ngữ: EN (US/UK)</option>
+                  <option value="vi">Ngôn ngữ: VI (Việt Nam)</option>
+                </select>
+              </>
             )}
             <label className="muted" style={{ fontSize: 12 }}>Hẹn giờ:</label>
             <input className="input" type="datetime-local" value={manual.publishAt} onChange={(e) => setManual({ ...manual, publishAt: e.target.value })} />

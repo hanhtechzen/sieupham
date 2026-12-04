@@ -1163,7 +1163,23 @@ function sanitizeOverlayText(text) {
 }
 
 /** Build the startEdit options for one clip (exported so the arguments can be inspected in tests). */
-function buildClipExportOptions({ inputPath, start, end, aspectFill = 'blur_bg', subtitlePath = '', overlayText = '', hasAudio = true }) {
+function buildClipExportOptions({
+  inputPath,
+  start,
+  end,
+  aspectFill = 'blur_bg',
+  subtitlePath = '',
+  overlayText = '',
+  hasAudio = true,
+  cheSub = false,
+  filterPreset = 'none',
+  watermarkOn = false,
+  watermarkText = '',
+  antiReup = false,
+  antiReupLevel = 'standard',
+  antiReupAudio = true,
+  antiReupCut = false,
+}) {
   // startTime / endTime are absolute positions; the editor converts them to `-ss start -t (end-start)`.
   return {
     action: 'studio_export',
@@ -1172,11 +1188,19 @@ function buildClipExportOptions({ inputPath, start, end, aspectFill = 'blur_bg',
     endTime: secToTc(end),
     resolution: '1080x1920',
     aspectFill: aspectFill === 'fill' ? 'fill' : aspectFill === 'fit' ? 'fit' : 'blur_bg',
+    cheSub: Boolean(cheSub),
+    filterPreset: filterPreset || 'none',
+    watermarkOn: Boolean(watermarkOn),
+    watermarkText: String(watermarkText || ''),
     subtitlePath: subtitlePath || undefined,
     overlayText: overlayText ? wrapTitle(sanitizeOverlayText(overlayText)) : '',
     overlayFontSize: 58,
     overlayY: 8,
     overlayColor: '#ffffff',
+    antiReup: Boolean(antiReup),
+    antiReupLevel: ['light', 'standard', 'aggressive'].includes(antiReupLevel) ? antiReupLevel : 'standard',
+    antiReupAudio: antiReupAudio !== false,
+    antiReupCut: Boolean(antiReupCut),
     // Without this the editor maps [0:a], which does not exist on silent videos.
     muteOriginal: hasAudio === false,
   };
@@ -1224,7 +1248,23 @@ async function exportShorts(payload = {}) {
         fs.writeFileSync(subtitlePath, buildVerticalAss(sliced), 'utf8');
       }
     }
-    const opts = buildClipExportOptions({ inputPath: job.filePath, start, end, aspectFill, subtitlePath, overlayText: overlayTitle ? title : '', hasAudio: job.analysis?.hasAudio !== false });
+    const opts = buildClipExportOptions({
+      inputPath: job.filePath,
+      start,
+      end,
+      aspectFill,
+      subtitlePath,
+      overlayText: overlayTitle ? title : '',
+      hasAudio: job.analysis?.hasAudio !== false,
+      cheSub: Boolean(payload.cheSub),
+      filterPreset: String(payload.filterPreset || 'none'),
+      watermarkOn: Boolean(payload.watermarkOn),
+      watermarkText: String(payload.watermarkText || ''),
+      antiReup: Boolean(payload.antiReup),
+      antiReupLevel: String(payload.antiReupLevel || 'standard'),
+      antiReupAudio: payload.antiReupAudio !== false,
+      antiReupCut: Boolean(payload.antiReupCut),
+    });
     await primeSourceInfo(job.filePath);
     const ej = startEdit(opts);
     results.push({
@@ -1257,11 +1297,25 @@ function findSceneTimesForFile(filePath) {
   return hit ? hit.sceneTimes : null;
 }
 
+async function waitForShortsJob(id, timeoutMs = 4 * 60 * 60 * 1000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const j = getShortsJob(id);
+    if (!j) throw new Error('Phiên phân tích Shorts đã bị xóa.');
+    if (j.status === 'done') return j;
+    if (j.status === 'error') throw new Error(j.error || 'Phân tích Shorts thất bại.');
+    if (j.status === 'cancelled') throw new Error('Phiên phân tích Shorts đã bị hủy.');
+    if (Date.now() > deadline) throw new Error('Hết thời gian chờ phân tích Shorts.');
+    await sleep(600);
+  }
+}
+
 restoreShortsJobs();
 
 module.exports = {
   // jobs / dashboard
   startShortsAnalysis,
+  waitForShortsJob,
   listShortsJobs,
   listShortsJobsDetailed,
   getShortsJob,

@@ -104,14 +104,139 @@ export interface ExportPayload {
   aspectFill: 'blur_bg' | 'fill' | 'fit';
   burnSubtitles: boolean;
   overlayTitle: boolean;
+  cheSub?: boolean;
+  antiReup?: boolean;
+  antiReupLevel?: 'light' | 'standard' | 'aggressive';
+  antiReupAudio?: boolean;
+  antiReupCut?: boolean;
+}
+
+export interface FactoryOptions {
+  cutMode: 'top_shorts' | 'full_video';
+  topCount: number;
+  minLen: number;
+  maxLen: number;
+  resolution: '1080x1920' | '1920x1080';
+  aspectFill: 'blur_bg' | 'fill' | 'fit';
+  targetLang: string;
+  voice?: string;
+  metaLang?: string;
+  multiSpeaker: boolean;
+  keepBackground: boolean;
+  burnSubtitles: boolean;
+  cheSub: boolean;
+  overlayHookTitle: boolean;
+  watermarkText?: string;
+  filterPreset?: string;
+  antiReup: boolean;
+  antiReupLevel: 'light' | 'standard' | 'aggressive';
+  antiReupAudio: boolean;
+  antiReupCut: boolean;
+  seriesName?: string;
+  episodeNumber?: number;
+  trimIntroSec?: number;
+  trimOutroSec?: number;
+  extraContext?: string;
+  autoRenameSeo: boolean;
+  autoThumbnail: boolean;
+  publishAccountId?: string;
+  publishPlatform?: ShortsPlatform;
+  publishPrivacy?: 'public' | 'unlisted' | 'private';
+  publishAfterMinutes?: number;
+  playlistId?: string;
+}
+
+export interface DubSyncIssue {
+  line: number;
+  time: string;
+  startSec: number;
+  kind: 'missing' | 'voice_switch' | 'overlap' | 'fast';
+  detail: string;
+}
+
+export interface DubSyncReport {
+  totalLines: number;
+  timed: boolean;
+  missingLines: number;
+  overlapLines: number;
+  googleFallbackLines: number;
+  fastLines: number;
+  shortenedLines: number;
+  backgroundSeparated: boolean | null;
+  needsReview: boolean;
+  summary: string;
+  issues: DubSyncIssue[];
+}
+
+export interface FactoryOutputItem {
+  clipIndex: number;
+  start: number;
+  end: number;
+  videoPath: string;
+  videoName: string;
+  thumbnailPath: string;
+  dubProvider: string | null;
+  antiReupLevel: string | null;
+  audioReport?: DubSyncReport | null;
+  needsReview?: boolean;
+  kit: MetadataSuggestion;
+  publish: { jobId: string; status: string; scheduledFor: string | null } | null;
+}
+
+export interface FactoryRun {
+  id: string;
+  title: string;
+  filePath: string;
+  status: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
+  stage: string;
+  stepIndex: number;
+  progress: number;
+  error: string | null;
+  options: FactoryOptions;
+  outputs: FactoryOutputItem[];
+  logs: string[];
+  createdAt: string;
+  finishedAt: string | null;
+}
+
+export interface MetadataChapter {
+  time: string;
+  title: string;
+}
+
+export interface CommunityPostSuggestion {
+  text: string;
+  pollQuestion: string;
+  pollOptions: string[];
+}
+
+export interface PublishGuide {
+  audioLanguage: string;
+  metadataLanguage: string;
+  recommendedPrivacy: string;
+  goldenHoursVn: string;
+  checklist: string[];
 }
 
 export interface MetadataSuggestion {
+  primaryKeyword?: string;
+  seriesName?: string;
+  episodeNumber?: number;
+  seriesBadge?: string;
+  seoFilename?: string;
+  seoThumbFilename?: string;
   titles: string[];
   description: string;
+  chapters?: MetadataChapter[];
+  chaptersText?: string;
   hashtags: string[];
   tags: string[];
+  endScreenScript?: string;
+  pinnedComments?: string[];
+  communityPost?: CommunityPostSuggestion;
+  publishGuide?: PublishGuide;
   platform: ShortsPlatform;
+  language?: string;
   aiUsed: boolean;
   aiError?: string;
   provider: string | null;
@@ -171,7 +296,14 @@ export const shortsApi = {
     transcribe?: boolean;
     provider?: string;
   }) => post<MetadataSuggestion>('/api/metadata/suggest', payload),
+  renameSeoFile: (filePath: string, newName: string) =>
+    post<{ path: string; name: string; unchanged: boolean }>('/api/metadata/rename-seo', { filePath, newName }),
   thumbnailCandidates: (filePath: string, count: number) =>
     post<{ dir: string; frames: ThumbnailFrame[]; usedSceneTimes: boolean; errors: string[] }>('/api/metadata/thumbnail-candidates', { filePath, count }),
   renderThumbnail: (payload: ThumbnailRenderPayload) => post<ThumbnailResult>('/api/metadata/thumbnail', payload),
+  startFactory: (payload: { filePath: string } & Partial<FactoryOptions>) => post<{ run: FactoryRun }>('/api/factory/run', payload),
+  listFactoryRuns: () => req<{ runs: FactoryRun[] }>('/api/factory/runs'),
+  getFactoryRun: (id: string) => req<{ run: FactoryRun }>(`/api/factory/runs/${encodeURIComponent(id)}`),
+  controlFactoryRun: (id: string, action: 'cancel' | 'remove') =>
+    post<Record<string, unknown>>(`/api/factory/runs/${encodeURIComponent(id)}/${action}`, {}),
 };

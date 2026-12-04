@@ -51,7 +51,19 @@ const PLATFORMS = {
   },
 };
 
-const LANG_NAMES = { vi: 'tiếng Việt', en: 'English', zh: '中文 (giản thể)', ja: '日本語', ko: '한국어', th: 'ภาษาไทย', id: 'Bahasa Indonesia' };
+const LANG_NAMES = {
+  vi: 'tiếng Việt',
+  en: 'English',
+  es: 'Español (neutro / Latinoamérica)',
+  pt: 'Português (Brasil)',
+  zh: '中文 (giản thể)',
+  ja: '日本語',
+  ko: '한국어',
+  th: 'ภาษาไทย',
+  id: 'Bahasa Indonesia',
+  fr: 'Français',
+  de: 'Deutsch',
+};
 
 // ---------------------------------------------------------------------------------------------
 // Text helpers
@@ -84,10 +96,15 @@ const STOPWORDS = new Set(
     'bạn mình tôi chúng ta họ anh chị em ông bà nó ai gì sao nào đâu đây kia ấy nhé nha nhá ạ à ơi ừ vâng thế vậy nữa lại còn chỉ mới đều cả ' +
     'nhưng nếu vì nên tại bởi do theo về trên dưới sau trước giữa ngoài người cái con việc điều lúc ngày năm tháng hôm nay mai qua hay thôi luôn đi đến ' +
     'phải biết thấy làm muốn nói xem đó này kìa vẫn chưa bị nhau mọi tất ' +
+    'tap tập chap chapter phan phần raw vietsub engsub thuyet minh mp4 mkv mov reup studio clip short shorts hd fullhd 1080p 720p ' +
     // English
     'the a an and or but if of to in on at for with by from as is are was were be been being it its this that these those i you he she we they me my your ' +
     'our their them his her not no yes do does did have has had will would can could should just so very too also then than there here what which who how ' +
-    'when where why all any some more most about into over out up down off again only own same video official full episode part ep vs'
+    'when where why all any some more most about into over out up down off again only own same video official full episode part ep vs ' +
+    // Spanish & Portuguese
+    'el la los las un una unos unas de del al en por para con sin sobre entre como que quien cual cuando donde este esta estos estas ese esa mi tu su sus ' +
+    'es son fue era ser estar hay mas muy pero ya todo todos toda una uno nos les le lo se no si ' +
+    'o a os as um uma do da dos das no na nos nas com sem mas como quem onde esse essa meu seu foi mais muito todos'
   ).split(/\s+/)
 );
 
@@ -164,19 +181,363 @@ function clipText(s, max) {
   return t.length > max ? `${t.slice(0, max - 1).trim()}…` : t;
 }
 
-/** Normalise an LLM (or heuristic) result into the response shape. */
-function normalizeSuggestion(raw, platform) {
+function toSeoSlug(s) {
+  const slug = removeDiacritics(String(s || ''))
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 68)
+    .replace(/-+$/g, '');
+  return slug || 'video-studio';
+}
+
+function fmtChapterTc(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+function buildDefaultChapters({ srt = '', durationSec = 0, language = 'vi', kw = [] }) {
+  const total = Math.max(45, Number(durationSec) || 180);
+  const cues = srt ? parseSrt(srt) : [];
+  const labelsByLang = {
+    es: ['Inicio y gancho principal', 'El conflicto estalla', 'El despertar del poder', 'Giro inesperado', 'Clímax y desenlace'],
+    pt: ['Início e gancho principal', 'O conflito começa', 'O despertar do poder', 'Reviravolta inesperada', 'Clímax e conclusão'],
+    en: ['Opening Hook', 'Rising Conflict', 'Hidden Power Awakens', 'Unexpected Twist', 'Climax & Ending'],
+    vi: ['Mở đầu & Hook cao trào', 'Biến cố ập đến', 'Thức tỉnh thực lực', 'Cú ngoặt bất ngờ', 'Cao trào & Kết cục'],
+  };
+  const labels = labelsByLang[language] || labelsByLang.vi;
+  const count = total < 90 ? 3 : total < 300 ? 4 : 5;
+  const chapters = [];
+  for (let i = 0; i < count; i++) {
+    const targetSec = i === 0 ? 0 : Math.max(i * 12, Math.round((total * i) / count));
+    let label = labels[i] || `${labels[labels.length - 1]} ${i + 1}`;
+    if (cues.length >= count) {
+      const near = cues.find((c) => c.start >= targetSec - 4) || cues[Math.min(cues.length - 1, Math.floor((cues.length * i) / count))];
+      if (near && near.text && i > 0) {
+        const snippet = clipText(near.text.replace(/\s+/g, ' '), 44);
+        if (snippet.length >= 6) label = snippet;
+      }
+    } else if (kw[i] && i > 0) {
+      label = `${labels[i]} (${kw[i]})`;
+    }
+    chapters.push({ time: i === 0 ? '00:00' : fmtChapterTc(targetSec), title: label });
+  }
+  return chapters;
+}
+
+function buildPublishGuide(language = 'vi') {
+  const guides = {
+    es: {
+      audioLanguage: 'es',
+      metadataLanguage: 'es',
+      recommendedPrivacy: 'unlisted / schedule (+2h)',
+      goldenHoursVn: '05:00 – 09:30 sáng & 20:00 – 22:30 tối (giờ VN • trúng tối Mỹ Latin/US Hispanic & trưa Tây Ban Nha)',
+      checklist: [
+        'Đổi tên file .mp4 & .jpg sang SEO Filename không dấu trước khi tải lên.',
+        'Đặt Ngôn ngữ video & âm thanh = Español (Latinoamérica / es) để thuật toán phân phối đúng tệp.',
+        'Tải lên ở chế độ Không công khai / Lên lịch trước tối thiểu 2 giờ để YouTube xử lý xong codec VP9/HD và quét bản quyền.',
+        'Gắn Màn hình kết thúc (End Screen) ở 15–20 giây cuối trỏ thẳng sang Tập tiếp theo hoặc Playlist.',
+        'Ngay khi công khai: thả Bình luận ghim (Bước 9) + đăng 1 bài Poll ở Tab Cộng đồng (Bước 10).',
+      ],
+    },
+    pt: {
+      audioLanguage: 'pt-BR',
+      metadataLanguage: 'pt-BR',
+      recommendedPrivacy: 'unlisted / schedule (+2h)',
+      goldenHoursVn: '04:00 – 08:30 sáng & 21:30 – 23:30 tối (giờ VN • trúng giờ vàng tối 18h–22h tại Brazil)',
+      checklist: [
+        'Đổi tên file .mp4 & .jpg sang SEO Filename không dấu trước khi tải lên.',
+        'Đặt Ngôn ngữ video & âm thanh = Português (Brasil / pt-BR).',
+        'Tải lên ở chế độ Không công khai / Lên lịch trước tối thiểu 2 giờ để xử lý HD/VP9.',
+        'Gắn End Screen 15 giây cuối kéo khán giả xem nối tiếp Tập sau (tăng Session Time).',
+        'Ghim ngay 1 bình luận câu hỏi tranh luận + đăng Poll Tab Cộng đồng.',
+      ],
+    },
+    en: {
+      audioLanguage: 'en',
+      metadataLanguage: 'en',
+      recommendedPrivacy: 'unlisted / schedule (+2h)',
+      goldenHoursVn: '05:00 – 09:00 sáng & 19:00 – 22:00 tối (giờ VN • trúng tối EST/PST Mỹ & tối UK)',
+      checklist: [
+        'Đổi tên file .mp4 & .jpg sang SEO Filename trước khi tải lên.',
+        'Đặt Ngôn ngữ video & âm thanh = English (United States / en).',
+        'Lên lịch (Schedule) trước 2 giờ để hoàn tất xử lý VP9 & kiểm tra Content ID.',
+        'Gắn End Screen 15 giây cuối + thẻ Playlist tăng thời lượng phiên xem.',
+        'Ghim bình luận đặt câu hỏi mở + đăng Poll Tab Cộng đồng.',
+      ],
+    },
+    vi: {
+      audioLanguage: 'vi',
+      metadataLanguage: 'vi',
+      recommendedPrivacy: 'unlisted / schedule (+1-2h)',
+      goldenHoursVn: '11:30 – 13:00 trưa & 19:30 – 21:30 tối (giờ VN)',
+      checklist: [
+        'Đổi tên file .mp4 & .jpg sang SEO Filename không dấu trước khi tải lên.',
+        'Đặt Ngôn ngữ video & âm thanh = Tiếng Việt (vi).',
+        'Tải lên ở chế độ Không công khai / Lên lịch trước 1–2 giờ để lên chuẩn nét HD/VP9.',
+        'Chèn Màn hình kết thúc (End Screen) 15 giây cuối trỏ vào video liên quan.',
+        'Thả bình luận ghim Seeding + bài bình chọn Tab Cộng đồng.',
+      ],
+    },
+  };
+  return guides[language] || guides.vi;
+}
+
+function localizedExtras(language, k1, k2) {
+  if (language === 'es') {
+    return {
+      endScreenScript: `Pero lo que ${k1} acaba de descubrir es solo el comienzo de una guerra mucho mayor. Haz clic en el video que aparece en pantalla ahora mismo para ver la Parte 2 y descubrir su verdadera venganza.`,
+      pinnedComments: [
+        `¿Qué habrías hecho tú en el lugar de ${k1}? ¿Perdonarías o irías por la venganza total? ¡Te leo en los comentarios! 👇`,
+        `¿Soy el único que piensa que el giro final con ${k2} cambió toda la historia? ¿Quién creen que ganará en el próximo episodio?`,
+        `Del 1 al 10, ¿qué calificación le das a este despertar de poder? ¡Comenta "PARTE 2" si quieres la continuación hoy mismo! 🔥`,
+      ],
+      communityPost: {
+        text: `¡Nuevo episodio en el canal sobre ${k1}! 🔥 La batalla contra ${k2} llegó al límite. Antes de ver el próximo capítulo, vota aquí abajo:`,
+        pollQuestion: `¿Cuál debería ser el siguiente movimiento de ${k1}?`,
+        pollOptions: [
+          'Revelar todo su poder oculto de inmediato ⚡',
+          'Seguir fingiendo debilidad para tenderles una trampa 🧠',
+          'Aliarse con su antiguo rival temporalmente 🤝',
+          'Quiero ver la Parte 2 ya mismo 🔥',
+        ],
+      },
+    };
+  }
+  if (language === 'pt') {
+    return {
+      endScreenScript: `Mas o que ${k1} acabou de descobrir é apenas o começo de algo muito maior. Clique no vídeo que está aparecendo na tela agora mesmo para assistir à Parte 2 sem perder nada!`,
+      pinnedComments: [
+        `O que você faria no lugar de ${k1}? Teria piedade ou iria atrás de vingança total? Comenta aqui embaixo! 👇`,
+        `Mais alguém ficou chocado com essa reviravolta envolvendo ${k2}? Quem leva a melhor no próximo episódio?`,
+        `De 1 a 10, que nota você dá para essa cena final? Comente "PARTE 2" para eu soltar a continuação hoje! 🔥`,
+      ],
+      communityPost: {
+        text: `Vídeo novo no ar sobre ${k1}! 🔥 O confronto com ${k2} pegou fogo. Vote na enquete abaixo:`,
+        pollQuestion: `Qual deve ser o próximo passo de ${k1}?`,
+        pollOptions: [
+          'Mostrar todo o seu poder verdadeiro agora ⚡',
+          'Esconder a força e preparar uma armadilha 🧠',
+          'Unir forças temporariamente com o rival 🤝',
+          'Solta a Parte 2 logo! 🔥',
+        ],
+      },
+    };
+  }
+  if (language === 'en') {
+    return {
+      endScreenScript: `What ${k1} just uncovered is only the tip of the iceberg. Click the video on your screen right now to jump straight into Part 2 and see how the payback unfolds!`,
+      pinnedComments: [
+        `Be honest — what would you have done in ${k1}'s shoes at that moment? Drop your thoughts below! 👇`,
+        `Did anyone else catch that subtle detail with ${k2} before the final twist? Who wins the next round?`,
+        `Rate this episode from 1 to 10! Comment "PART 2" if you want the next chapter uploaded ASAP! 🔥`,
+      ],
+      communityPost: {
+        text: `New recap episode featuring ${k1} is live! 🔥 Things escalated fast with ${k2}. Cast your vote below:`,
+        pollQuestion: `What should ${k1}'s next move be?`,
+        pollOptions: [
+          'Unleash full hidden power immediately ⚡',
+          'Play weak and set up the ultimate trap 🧠',
+          'Form a temporary alliance with the rival 🤝',
+          'Drop Part 2 right now! 🔥',
+        ],
+      },
+    };
+  }
+  return {
+    endScreenScript: `Nhưng thứ mà ${k1} vừa chạm tới mới chỉ là phần nổi của tảng băng chìm. Bấm ngay vào video đang hiện trên màn hình để xem tiếp Phần 2 và chứng kiến màn phản đòn cuối cùng!`,
+    pinnedComments: [
+      `Nếu ở vào tình thế của ${k1} lúc đó, anh em sẽ chọn nhẫn nhịn tiếp hay lật bài ngửa luôn? Comment bàn luận bên dưới nhé! 👇`,
+      `Có ai để ý chi tiết ẩn liên quan tới ${k2} ở đoạn cao trào không? Theo mọi người tập sau phe nào thắng?`,
+      `Chấm điểm tập hôm nay trên thang 1–10 nhé! Comment "PHẦN 2" để mình lên ngay tập tiếp theo tối nay! 🔥`,
+    ],
+    communityPost: {
+      text: `Tập mới về ${k1} vừa lên sóng! 🔥 Màn đối đầu với ${k2} đang căng như dây đàn. Anh em bình chọn hướng đi tập tiếp theo nhé:`,
+      pollQuestion: `Theo bạn ${k1} nên ra tay thế nào ở tập tới?`,
+      pollOptions: [
+        'Tung toàn bộ thực lực thật sự nghiền ép luôn ⚡',
+        'Tiếp tục giả yếu dụ kẻ địch vào bẫy lớn 🧠',
+        'Tạm bắt tay với đối thủ cũ để lật kèo 🤝',
+        'Hóng Phần 2 lên sóng ngay tối nay! 🔥',
+      ],
+    },
+  };
+}
+
+/** Normalise an LLM (or heuristic) result into the full 15-step YouTube A-Z response shape. */
+function normalizeSuggestion(raw, platform, ctx = {}) {
   const cfg = PLATFORMS[platform] || PLATFORMS.youtube;
+  const language = ctx.language || 'vi';
+  const fallbackChapters = buildDefaultChapters({ srt: ctx.rawSrt || '', durationSec: ctx.durationSec || 0, language, kw: ctx.kw || [] });
   const asList = (v) => (Array.isArray(v) ? v : typeof v === 'string' ? v.split(/[,\n]+/) : []);
   const titles = uniqueBy(
     asList(raw?.titles || raw?.title_options || raw?.title).map((t) => clipText(String(t).replace(/^\s*\d+[.)]\s*/, '').replace(/^["']|["']$/g, ''), cfg.titleMax)),
     (t) => t.toLowerCase()
   ).slice(0, 5);
   const hashtagSrc = asList(raw?.hashtags).flatMap((h) => String(h).split(/\s+(?=#)/));
-  const hashtags = uniqueBy(hashtagSrc.map(toHashtag), (h) => h).slice(0, Math.max(cfg.hashtagMax, 3) + 3);
+  const hashtags = uniqueBy(hashtagSrc.map(toHashtag), (h) => h).slice(0, Math.min(12, Math.max(cfg.hashtagMax, 3) + 2));
   const tags = uniqueBy(asList(raw?.tags || raw?.keywords).map((t) => clipText(String(t).trim().replace(/^#+/, ''), 30)), (t) => t.toLowerCase()).slice(0, cfg.tagMax + 5);
-  const description = String(raw?.description || '').trim();
-  return { titles, description, hashtags, tags };
+
+  const primaryKeyword = clipText(String(raw?.primaryKeyword || raw?.primary_keyword || tags[0] || titles[0] || 'video').trim(), 60);
+  const slugBasis = raw?.seoFilename
+    ? String(raw.seoFilename).replace(/\.(mp4|mov|mkv)$/i, '')
+    : primaryKeyword.length >= 12
+      ? primaryKeyword
+      : titles[0] || primaryKeyword;
+  const slug = toSeoSlug(slugBasis);
+  const seoFilename = `${slug}.mp4`;
+  const seoThumbFilename = `${slug}-thumb.jpg`;
+
+  // Normalize chapters: always start with 00:00 and keep >= 3 entries for YouTube
+  let chapters = [];
+  if (Array.isArray(raw?.chapters) && raw.chapters.length >= 3) {
+    chapters = raw.chapters
+      .map((c, idx) => {
+        if (typeof c === 'string') {
+          const m = c.trim().match(/^(\d{1,2}:\d{2}(?::\d{2})?)\s*[-–—:]?\s*(.+)$/);
+          if (m) return { time: idx === 0 ? '00:00' : m[1], title: clipText(m[2], 60) };
+          return null;
+        }
+        if (c && typeof c === 'object') {
+          return { time: idx === 0 ? '00:00' : String(c.time || '00:00').trim(), title: clipText(c.title || c.label || `Part ${idx + 1}`, 60) };
+        }
+        return null;
+      })
+      .filter((c) => c && c.title);
+  }
+  if (chapters.length < 3) chapters = fallbackChapters;
+  chapters[0].time = '00:00';
+  const chaptersText = chapters.map((c) => `${c.time} ${c.title}`).join('\n');
+
+  let description = String(raw?.description || '').trim();
+  if (platform === 'youtube' && description && !/\b00:00\b/.test(description)) {
+    description = `${description}\n\n⏱️ Chapters:\n${chaptersText}`;
+  }
+  if (hashtags.length && description && !/#\w+/.test(description)) {
+    description = `${description}\n\n${hashtags.slice(0, 5).join(' ')}`;
+  }
+
+  const defaults = localizedExtras(language, primaryKeyword, tags[1] || primaryKeyword);
+  const endScreenScript = clipText(String(raw?.endScreenScript || raw?.end_screen_script || defaults.endScreenScript), 360);
+  const rawComments = asList(raw?.pinnedComments || raw?.pinned_comments)
+    .map((s) => clipText(String(s).replace(/^\s*\d+[.)]\s*/, ''), 280))
+    .filter(Boolean);
+  const pinnedComments = rawComments.length >= 2 ? rawComments.slice(0, 3) : defaults.pinnedComments;
+
+  const rawCp = raw?.communityPost || raw?.community_post || {};
+  const pollOpts = asList(rawCp?.pollOptions || rawCp?.poll_options)
+    .map((o) => clipText(String(o), 65))
+    .filter(Boolean)
+    .slice(0, 4);
+  const communityPost = {
+    text: clipText(String(rawCp?.text || defaults.communityPost.text), 400),
+    pollQuestion: clipText(String(rawCp?.pollQuestion || rawCp?.poll_question || defaults.communityPost.pollQuestion), 120),
+    pollOptions: pollOpts.length >= 2 ? pollOpts : defaults.communityPost.pollOptions,
+  };
+
+  return {
+    primaryKeyword,
+    seoFilename,
+    seoThumbFilename,
+    titles,
+    description,
+    chapters,
+    chaptersText,
+    hashtags,
+    tags,
+    endScreenScript,
+    pinnedComments,
+    communityPost,
+    publishGuide: buildPublishGuide(language),
+  };
+}
+
+function applySeriesBranding(kit, { seriesName = '', episodeNumber = 0, language = 'es' } = {}) {
+  const sName = String(seriesName || '').trim();
+  const ep = Math.max(0, Math.floor(Number(episodeNumber) || 0));
+  if (!sName && !ep) return kit;
+
+  const lang = String(language || 'es').toLowerCase().slice(0, 2);
+  const cfg = {
+    es: { epWord: 'Capítulo', nextWord: 'Capítulo', badge: 'CAP.', langTag: 'Español Latino', slug: 'cap' },
+    pt: { epWord: 'Episódio', nextWord: 'Episódio', badge: 'EP.', langTag: 'Português BR', slug: 'ep' },
+    en: { epWord: 'Episode', nextWord: 'Episode', badge: 'EP.', langTag: 'English', slug: 'ep' },
+    vi: { epWord: 'Tập', nextWord: 'Tập', badge: 'TẬP', langTag: 'Thuyết Minh', slug: 'tap' },
+  }[lang] || { epWord: 'Episode', nextWord: 'Episode', badge: 'EP.', langTag: '', slug: 'ep' };
+
+  const epPad = ep > 0 ? String(ep).padStart(2, '0') : '';
+  const nextPad = ep > 0 ? String(ep + 1).padStart(2, '0') : '';
+  const headerPrefix = [sName, ep > 0 ? `${cfg.epWord} ${epPad}` : ''].filter(Boolean).join(' ');
+  const nextEpisodeLabel = ep > 0 ? `${cfg.nextWord} ${nextPad}` : '';
+
+  const stripSeriesNoise = (t) =>
+    String(t || '')
+      .replace(/\|\s*(Resumen Completo|Resumo Completo|Full Recap|Tóm tắt trọn bộ)\s*$/i, '')
+      .trim();
+
+  const titles = (kit.titles || []).map((raw, idx) => {
+    const clean = stripSeriesNoise(raw);
+    const hasEp = ep > 0 && new RegExp(`\\b0?${ep}\\b`).test(clean);
+    const hasSeries = sName && clean.toLowerCase().includes(sName.toLowerCase());
+    if (hasSeries && hasEp) return clipText(clean, 100);
+    if (idx === 0) {
+      const hook = clean && clean.toLowerCase() !== sName.toLowerCase() ? ` — ${clean}` : '';
+      const suffix = cfg.langTag ? ` (${cfg.langTag})` : '';
+      return clipText(`${headerPrefix}${hook}${suffix}`, 100);
+    }
+    return clipText(`${headerPrefix} | ${clean}`, 100);
+  });
+
+  const seriesSlug = sName ? toSeoSlug(sName) : '';
+  const kwSlug = toSeoSlug(kit.primaryKeyword || '');
+  const kwTail = kwSlug && kwSlug !== seriesSlug ? `-${kwSlug.slice(0, 26)}` : '';
+  const epSlug = ep > 0 ? `${cfg.slug}-${epPad}` : '';
+  const fullSlug = [seriesSlug, epSlug].filter(Boolean).join('-') + kwTail;
+  const seoFilename = `${toSeoSlug(fullSlug || kit.seoFilename)}.mp4`;
+  const seoThumbFilename = `${toSeoSlug(fullSlug || kit.seoFilename)}-thumb.jpg`;
+
+  const replaceNextRef = (text) => {
+    if (!text || !nextEpisodeLabel) return text;
+    return String(text).replace(/\b(Parte\s*2|Part\s*2|Phần\s*2|PARTE\s*2|PART\s*2|PHẦN\s*2)\b/g, (m) =>
+      m === m.toUpperCase() ? nextEpisodeLabel.toUpperCase() : nextEpisodeLabel
+    );
+  };
+
+  const seriesTag = sName ? toHashtag(sName) : '';
+  const hashtags = uniqueBy([seriesTag, ...(kit.hashtags || [])].filter(Boolean), (h) => h).slice(0, 8);
+  const tags = uniqueBy([sName, ep > 0 ? `${sName} ${cfg.epWord} ${epPad}`.trim() : '', ...(kit.tags || [])].filter(Boolean), (t) => t.toLowerCase()).slice(0, 20);
+  const seriesBadge = [ep > 0 ? `${cfg.badge} ${epPad}` : '', sName ? sName.toUpperCase() : ''].filter(Boolean).join(' • ');
+
+  const descLead = headerPrefix && !String(kit.description || '').toLowerCase().includes(headerPrefix.toLowerCase())
+    ? `🎬 ${headerPrefix}${cfg.langTag ? ` (${cfg.langTag})` : ''}\n`
+    : '';
+
+  return {
+    ...kit,
+    seriesName: sName,
+    episodeNumber: ep || undefined,
+    seriesBadge,
+    titles,
+    seoFilename,
+    seoThumbFilename,
+    description: `${descLead}${replaceNextRef(kit.description || '')}`,
+    endScreenScript: replaceNextRef(kit.endScreenScript || ''),
+    pinnedComments: (kit.pinnedComments || []).map(replaceNextRef),
+    communityPost: kit.communityPost
+      ? {
+          ...kit.communityPost,
+          text: replaceNextRef(kit.communityPost.text),
+          pollQuestion: replaceNextRef(kit.communityPost.pollQuestion),
+          pollOptions: (kit.communityPost.pollOptions || []).map(replaceNextRef),
+        }
+      : kit.communityPost,
+    hashtags,
+    tags,
+  };
 }
 
 function transcriptExcerpt(srt, maxChars = 6000) {
@@ -190,23 +551,72 @@ function transcriptExcerpt(srt, maxChars = 6000) {
   return `${text.slice(0, head)} … ${text.slice(text.length - (maxChars - head))}`;
 }
 
-function heuristicSuggestion({ name, context, transcript, platform, language }) {
-  const en = language === 'en';
-  const kw = extractKeywords({ name, context, transcript });
-  const k1 = kw[0] || (en ? 'this video' : 'video này');
-  const k2 = kw[1] || kw[0] || (en ? 'the best moments' : 'khoảnh khắc hay');
-  const titleBase = name && name.length >= 6 ? capitalize(name) : capitalize(k1);
-  const titles = en
-    ? [titleBase, `${capitalize(k1)}: what nobody tells you`, `The truth about ${k1} will surprise you`, `${capitalize(k1)} & ${k2} — watch till the end!`, `Best ${k1} moments you can't miss`]
-    : [titleBase, `${capitalize(k1)}: điều ít ai biết`, `Sự thật về ${k1} khiến ai cũng bất ngờ`, `${capitalize(k1)} và ${k2} — xem đến cuối!`, `Những khoảnh khắc ${k1} đáng xem nhất`];
+function heuristicSuggestion({ name, context, transcript, rawSrt = '', durationSec = 0, platform, language }) {
+  const kwSourceName = language && language !== 'vi' && (context || transcript) ? '' : name;
+  const kw = extractKeywords({ name: kwSourceName, context, transcript });
+  const defaultsByLang = {
+    es: { f1: 'esta historia', f2: 'el momento decisivo' },
+    pt: { f1: 'esta história', f2: 'o momento decisivo' },
+    en: { f1: 'this story', f2: 'the turning point' },
+    vi: { f1: 'câu chuyện này', f2: 'khoảnh khắc cao trào' },
+  };
+  const fb = defaultsByLang[language] || defaultsByLang.vi;
+  const k1 = kw[0] || fb.f1;
+  const k2 = kw[1] || kw[0] || fb.f2;
+  const titleBase = (!kwSourceName || kwSourceName.length < 6) ? capitalize(k1) : capitalize(kwSourceName);
+  let titles;
+  if (language === 'es') {
+    titles = [
+      `${titleBase} | Resumen Completo`,
+      `Todos se burlaron de ${k1}, pero nadie esperaba su verdadero poder`,
+      `${capitalize(k1)}: El giro final que dejó a todos en shock`,
+      `La historia completa de ${k1} y ${k2} — Resumen en Español`,
+      `¿Cómo logró ${k1} cambiar su destino? ¡Míralo hasta el final!`,
+    ];
+  } else if (language === 'pt') {
+    titles = [
+      `${titleBase} | Resumo Completo`,
+      `Todos duvidaram de ${k1}, até ele revelar seu verdadeiro poder`,
+      `${capitalize(k1)}: A reviravolta final que chocou a todos`,
+      `A história completa de ${k1} e ${k2} — Resumo em Português`,
+      `Como ${k1} virou o jogo no último segundo? Assista até o fim!`,
+    ];
+  } else if (language === 'en') {
+    titles = [
+      `${titleBase} | Full Recap`,
+      `Everyone Looked Down on ${capitalize(k1)} Until True Power Awakened`,
+      `The Truth About ${capitalize(k1)} Will Leave You Speechless`,
+      `${capitalize(k1)} & ${capitalize(k2)} — Watch Till the End!`,
+      `How ${capitalize(k1)} Turned the Tables Against All Odds`,
+    ];
+  } else {
+    titles = [
+      titleBase,
+      `${capitalize(k1)}: Màn lật kèo khiến tất cả sững sờ`,
+      `Bị coi thường và cú phản đòn của ${k1} — Tóm tắt trọn bộ`,
+      `${capitalize(k1)} và ${k2} — Xem đến phút cuối!`,
+      `Sự thật đằng sau ${k1} ít ai ngờ tới`,
+    ];
+  }
   const sentences = String(transcript || '').match(/[^.!?…。！？]+[.!?…。！？]+/g) || [];
-  const lead = clipText(sentences.slice(0, 3).join(' ') || context || '', 320);
-  const tail = en
-    ? `\n\nKeywords: ${kw.slice(0, 6).join(', ')}.\nLike, share and follow for more!`
-    : `\n\nNội dung chính: ${kw.slice(0, 6).join(', ')}.\nĐừng quên thích, chia sẻ và theo dõi để xem thêm video mới!`;
-  const platformTags = { youtube: ['#shorts'], tiktok: ['#fyp', en ? '#viral' : '#xuhuong'], facebook: ['#reels'] }[platform] || [];
-  const hashtags = [...kw.slice(0, 6).map(toHashtag), ...platformTags];
-  return normalizeSuggestion({ titles, description: `${lead || titleBase}${tail}`, hashtags, tags: kw }, platform);
+  const lead = clipText(sentences.slice(0, 3).join(' ') || context || titleBase, 320);
+  const tailMap = {
+    es: `\n\n📌 Tema principal: ${kw.slice(0, 6).join(', ') || k1}.\n¡Suscríbete, deja tu like y activa la campanita para no perderte la siguiente parte!`,
+    pt: `\n\n📌 Tema principal: ${kw.slice(0, 6).join(', ') || k1}.\nInscreva-se no canal, deixe seu like e ative o sininho para a próxima parte!`,
+    en: `\n\n📌 Main topics: ${kw.slice(0, 6).join(', ') || k1}.\nSubscribe, hit like and turn on notifications so you never miss Part 2!`,
+    vi: `\n\n📌 Nội dung chính: ${kw.slice(0, 6).join(', ') || k1}.\nĐừng quên nhấn Thích, Đăng ký kênh và bật chuông để đón xem phần tiếp theo!`,
+  };
+  const platformTags = {
+    youtube: language === 'es' ? ['#resumen', '#historia'] : language === 'pt' ? ['#resumo', '#historia'] : ['#recap', '#shorts'],
+    tiktok: ['#fyp', language === 'vi' ? '#xuhuong' : '#viral'],
+    facebook: ['#reels'],
+  }[platform] || [];
+  const hashtags = [...kw.slice(0, 4).map(toHashtag), ...platformTags];
+  return normalizeSuggestion(
+    { primaryKeyword: k1, titles, description: `${lead}${tailMap[language] || tailMap.vi}`, hashtags, tags: kw },
+    platform,
+    { language, rawSrt, durationSec, kw }
+  );
 }
 
 async function suggestMetadata(payload = {}) {
@@ -219,6 +629,7 @@ async function suggestMetadata(payload = {}) {
 
   const name = filePath ? cleanVideoName(filePath) : '';
   let transcript = '';
+  let rawSrt = '';
   let transcriptSource = '';
   const notes = [];
   if (filePath) {
@@ -232,6 +643,7 @@ async function suggestMetadata(payload = {}) {
       }
     }
     if (t) {
+      rawSrt = t.srt || '';
       transcript = transcriptExcerpt(t.srt);
       transcriptSource = t.source;
     }
@@ -245,20 +657,32 @@ async function suggestMetadata(payload = {}) {
     }
   }
 
+  const seriesName = String(payload.seriesName || '').trim();
+  const episodeNumber = Math.max(0, Math.floor(Number(payload.episodeNumber) || 0));
+  const seriesHint = seriesName || episodeNumber
+    ? `Phim bộ: "${seriesName || '(chưa đặt tên)'}"${episodeNumber ? ` — Tập ${episodeNumber}` : ''}`
+    : '';
+  const kw = extractKeywords({ name, context: [seriesName, extraContext].filter(Boolean).join(' '), transcript });
   const cfg = PLATFORMS[platform];
   const langName = LANG_NAMES[language] || language;
-  const system = `Bạn là chuyên gia tối ưu nội dung mạng xã hội (${cfg.label}). Chỉ trả lời bằng JSON hợp lệ.`;
+  const system = `Bạn là chuyên gia tăng trưởng kênh ${cfg.label} (SEO, CTR, giữ chân Session Time). Chỉ trả lời bằng JSON hợp lệ.`;
   const prompt = [
-    `Viết metadata đăng video lên ${cfg.label}, bằng ${langName}.`,
+    `Xây trọn bộ gói xuất bản YouTube A-Z cho video đăng lên ${cfg.label}, hoàn toàn bằng ${langName}.`,
     ...cfg.rules.map((r) => `- ${r}`),
-    '- Không bịa thông tin không có trong dữ liệu. Không dùng ký tự < >.',
+    '- primaryKeyword: 1 cụm từ khóa SEO hạt nhân chính (2-5 từ) đặt ngay đầu tiêu đề số 1 và 2 dòng đầu mô tả.',
+    '- chapters: mảng 4-6 phân đoạn thời gian bắt đầu chính xác từ "00:00" (VD [{"time":"00:00","title":"..."}]) khớp thời lượng video.',
+    '- endScreenScript: 1-2 câu lời dẫn 15 giây cuối video gây tò mò kéo người xem bấm vào Màn hình kết thúc (End Screen / tập tiếp theo).',
+    '- pinnedComments: 3 câu bình luận ghim (Seeding) đặt câu hỏi gây tranh luận để kéo bình luận.',
+    '- communityPost: bài đăng Tab Cộng đồng gồm {"text":"...","pollQuestion":"...","pollOptions":["4 lựa chọn ngắn gọn"]}.',
+    '- Không bịa thông tin ngoài dữ liệu. Không dùng ký tự < >.',
     '',
+    seriesHint,
     `Tên file: ${name || '(không có)'}`,
     durationSec ? `Thời lượng: ${durationSec} giây` : '',
     extraContext ? `Thông tin thêm từ người dùng: ${extraContext}` : '',
     transcript ? `Lời thoại (trích):\n${transcript}` : 'Không có lời thoại — dựa vào tên file và thông tin thêm.',
     '',
-    'Trả về đúng JSON: {"titles":["5 phương án tiêu đề khác nhau"],"description":"...","hashtags":["#..."],"tags":["..."]}',
+    'Trả về đúng JSON: {"primaryKeyword":"...","titles":["5 tiêu đề"],"description":"...","chapters":[{"time":"00:00","title":"..."}],"hashtags":["#..."],"tags":["..."],"endScreenScript":"...","pinnedComments":["3 câu"],"communityPost":{"text":"...","pollQuestion":"...","pollOptions":["...","...","...","..."]}}',
   ]
     .filter((l) => l !== '')
     .join('\n');
@@ -267,17 +691,48 @@ async function suggestMetadata(payload = {}) {
   try {
     const res = await generateText({ prompt, system, provider: payload.provider || 'auto' });
     const parsed = extractJson(res.text);
-    const norm = parsed && !Array.isArray(parsed) ? normalizeSuggestion(parsed, platform) : null;
+    const norm = parsed && !Array.isArray(parsed) ? normalizeSuggestion(parsed, platform, { language, rawSrt, durationSec, kw }) : null;
     if (norm && norm.titles.length && norm.description) {
-      return { ...norm, platform, aiUsed: true, provider: res.provider, model: res.model, transcriptUsed: Boolean(transcript), transcriptSource, notes };
+      const branded = applySeriesBranding(norm, { seriesName, episodeNumber, language });
+      return { ...branded, platform, language, aiUsed: true, provider: res.provider, model: res.model, transcriptUsed: Boolean(transcript), transcriptSource, notes };
     }
     aiError = 'AI trả về dữ liệu không đúng định dạng JSON.';
   } catch (e) {
     aiError = e.message;
   }
-  const fallback = heuristicSuggestion({ name, context: extraContext, transcript, platform, language });
+  const fallback = heuristicSuggestion({ name, context: [seriesName, extraContext].filter(Boolean).join(' '), transcript, rawSrt, durationSec, platform, language });
+  const branded = applySeriesBranding(fallback, { seriesName, episodeNumber, language });
   notes.push(`Gợi ý tự động (KHÔNG dùng AI) từ tên file${transcript ? ', lời thoại' : ''}${extraContext ? ', mô tả thêm' : ''} — nên chỉnh lại trước khi đăng.`);
-  return { ...fallback, platform, aiUsed: false, aiError, provider: null, model: null, transcriptUsed: Boolean(transcript), transcriptSource, notes };
+  return { ...branded, platform, language, aiUsed: false, aiError, provider: null, model: null, transcriptUsed: Boolean(transcript), transcriptSource, notes };
+}
+
+/**
+ * Step 13 (SEO Thô — raw file slug): safely renames a local video file inside downloadDir/exports
+ * to a clean keyword-rich filename before uploading to YouTube.
+ */
+function renameSeoMediaFile({ filePath, newName } = {}) {
+  const src = String(filePath || '').trim();
+  if (!src || !fs.existsSync(src) || !fs.statSync(src).isFile()) {
+    throw new Error('File video nguồn không tồn tại.');
+  }
+  const settings = loadSettings();
+  const allowedRoot = path.resolve(settings.downloadDir);
+  const resolvedSrc = path.resolve(src);
+  if (!resolvedSrc.toLowerCase().startsWith(allowedRoot.toLowerCase())) {
+    throw new Error('Chỉ cho phép đổi tên SEO với file nằm trong thư mục tải về / exports của Studio.');
+  }
+  const ext = path.extname(resolvedSrc) || '.mp4';
+  const rawSlug = toSeoSlug(String(newName || '').replace(/\.[a-z0-9]{2,4}$/i, ''));
+  const dir = path.dirname(resolvedSrc);
+  let candidate = path.join(dir, `${rawSlug}${ext}`);
+  if (path.resolve(candidate) === resolvedSrc) {
+    return { path: resolvedSrc, name: path.basename(resolvedSrc), unchanged: true };
+  }
+  for (let i = 2; fs.existsSync(candidate) && i < 200; i++) {
+    candidate = path.join(dir, `${rawSlug}-${i}${ext}`);
+  }
+  fs.renameSync(resolvedSrc, candidate);
+  return { path: candidate, name: path.basename(candidate), unchanged: false };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -550,12 +1005,17 @@ async function renderThumbnail(payload = {}) {
 module.exports = {
   PLATFORMS,
   suggestMetadata,
+  renameSeoMediaFile,
   extractThumbnailCandidates,
   renderThumbnail,
   // pure helpers (unit tests)
   cleanVideoName,
   extractKeywords,
   toHashtag,
+  toSeoSlug,
+  applySeriesBranding,
+  buildDefaultChapters,
+  buildPublishGuide,
   normalizeSuggestion,
   heuristicSuggestion,
   escapeFilterValue,

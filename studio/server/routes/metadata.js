@@ -1,10 +1,18 @@
 // Title / description / hashtag suggestions and thumbnail generation.
-const { suggestMetadata, extractThumbnailCandidates, renderThumbnail } = require('../metadata');
+const { suggestMetadata, extractThumbnailCandidates, renderThumbnail, renameSeoMediaFile } = require('../metadata');
 
 module.exports = (app) => {
   app.post('/api/metadata/suggest', async (req, res) => {
     try {
       res.json(await suggestMetadata(req.body || {}));
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/metadata/rename-seo', (req, res) => {
+    try {
+      res.json(renameSeoMediaFile(req.body || {}));
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
